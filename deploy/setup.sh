@@ -8,6 +8,7 @@
 #
 # 免交互（同名环境变量优先于提示）：
 #   WHITEBOARD_DOMAIN AUTHELIA_DOMAIN TZ
+#   CADDY_HTTP_PORT CADDY_HTTPS_PORT
 #   AUTHELIA_USERNAME AUTHELIA_DISPLAYNAME AUTHELIA_EMAIL AUTHELIA_PASSWORD
 #
 # 幂等：已生成的密钥和账号不会覆盖，可反复执行。
@@ -30,7 +31,7 @@ no_pull=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) no_pull=1 ;;
-    -h | --help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h | --help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "未知参数：${arg}（--help 查看用法）" >&2; exit 1 ;;
   esac
 done
@@ -89,24 +90,24 @@ port_busy() {
 }
 
 check_ports() {
-  log "检查 80 / 443 端口"
-  # 重跑场景：本项目的 caddy 已经占着 80/443，不算冲突
+  log "检查 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 端口"
+  # 重跑场景：本项目的 caddy 已经占着端口，不算冲突
   if [[ -n "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]]; then
     info "检测到本项目 caddy 已在运行，跳过端口检查"
     return
   fi
   local port busy=()
-  for port in 80 443; do
+  for port in "$CADDY_HTTP_PORT" "$CADDY_HTTPS_PORT"; do
     if port_busy "$port"; then
       busy+=("$port")
     fi
   done
   if (( ${#busy[@]} > 0 )); then
     info "被占用：${busy[*]}"
-    ss -ltnp 2>/dev/null | grep -E ':(80|443)\b' || true
-    die "请先释放 ${busy[*]}（Cloudflare Full 模式回源必须走 443），再重新执行本脚本"
+    ss -ltnp 2>/dev/null | grep -E ":(${CADDY_HTTP_PORT}|${CADDY_HTTPS_PORT})\b" || true
+    die "请先释放 ${busy[*]}，再重新执行本脚本"
   fi
-  info "80 / 443 空闲"
+  info "${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 空闲"
 }
 
 pull_code() {
@@ -123,44 +124,45 @@ pull_code() {
 }
 
 write_env() {
-  log "配置域名"
+  log "配置域名与端口"
   # 已有的 .env 只用来取默认值，变量本身可能来自外部环境
   if [[ -f "$ENV_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$ENV_FILE"
   fi
-  local whiteboard authelia tz
+  local whiteboard authelia tz http_port https_port port
   whiteboard="$(ask '白板域名' 'kanb.example.com' "${WHITEBOARD_DOMAIN:-}")"
   authelia="$(ask '登录门户域名' "auth.${whiteboard}" "${AUTHELIA_DOMAIN:-}")"
   tz="$(ask '时区' 'Asia/Shanghai' "${TZ:-}" 1)"
+  http_port="$(ask 'Caddy 宿主机 HTTP 端口' '80' "${CADDY_HTTP_PORT:-}")"
+  https_port="$(ask 'Caddy 宿主机 HTTPS 端口' '443' "${CADDY_HTTPS_PORT:-}")"
   [[ "$whiteboard" =~ $DOMAIN_PATTERN ]] || die "白板域名不合法：${whiteboard}"
   [[ "$authelia" =~ $DOMAIN_PATTERN ]] || die "登录门户域名不合法：${authelia}"
   [[ "$whiteboard" != "$authelia" ]] || die "白板域名与登录门户域名不能相同"
+  for port in "$http_port" "$https_port"; do
+    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "端口不合法：${port}"
+  done
+  [[ "$http_port" != "$https_port" ]] || die "HTTP 与 HTTPS 端口不能相同"
   umask 077
   cat > "$ENV_FILE" <<EOF
 WHITEBOARD_DOMAIN=${whiteboard}
 AUTHELIA_DOMAIN=${authelia}
 TZ=${tz}
+CADDY_HTTP_PORT=${http_port}
+CADDY_HTTPS_PORT=${https_port}
 EOF
   info "已写入 ${ENV_FILE}"
   WHITEBOARD_DOMAIN="$whiteboard"
   AUTHELIA_DOMAIN="$authelia"
-}
-
-resolve_ips() {
-  local host="$1"
-  if command -v getent >/dev/null 2>&1; then
-    getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | head -3 | tr '\n' ' '
-  elif command -v dig >/dev/null 2>&1; then
-    dig +short "$host" 2>/dev/null | head -3 | tr '\n' ' '
-  fi
+  CADDY_HTTP_PORT="$http_port"
+  CADDY_HTTPS_PORT="$https_port"
 }
 
 check_dns() {
   log "检查域名解析（仅提示，不阻塞）"
   local host ips
   for host in "$WHITEBOARD_DOMAIN" "$AUTHELIA_DOMAIN"; do
-    ips="$(resolve_ips "$host")"
+    ips="$({ getent ahosts "$host" 2>/dev/null || dig +short "$host" 2>/dev/null; } | awk '{print $1}' | sort -u | head -3 | tr '\n' ' ')"
     if [[ -z "$ips" ]]; then
       info "${host} 尚未解析 —— 请在 Cloudflare 加 A 记录指向本机并开启代理"
     else
@@ -247,8 +249,7 @@ wait_for_services() {
     running="$(grep -c ' running$' <<<"$states" || true)"
     bad="$(grep -vE ' (running|created)$' <<<"$states" || true)"
     if [[ -n "$bad" ]]; then
-      info "异常容器："
-      while IFS= read -r line; do info "$line"; done <<<"$bad"
+      info "异常容器：$(tr '\n' ' ' <<<"$bad")"
       docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
       die "启动失败，请按上方日志排查后重新执行本脚本"
     fi
@@ -264,26 +265,23 @@ wait_for_services() {
 print_summary() {
   log "部署完成"
   cat <<EOF
-    白板地址：https://${WHITEBOARD_DOMAIN}
-    登录门户：https://${AUTHELIA_DOMAIN}
-
-    Cloudflare 侧必须满足（脚本无法代劳）：
-      1) ${WHITEBOARD_DOMAIN} 与 ${AUTHELIA_DOMAIN} 的 A 记录都指向本机，且开启代理（橙云）
-      2) SSL/TLS → 加密模式 = Full（Flexible 会重定向死循环，Full (strict) 会报 526）
-
-    常用命令：
-      docker compose -f deploy/docker-compose.yml logs -f
-      docker compose -f deploy/docker-compose.yml restart authelia   # 改 users.yml 后必须重启
-
-    数据在命名卷 kanboard_app-data；宿主机 server/data 不会自动迁移，需要时手动拷贝。
+    白板：https://${WHITEBOARD_DOMAIN}    登录门户：https://${AUTHELIA_DOMAIN}
+    Cloudflare：两个域名 A 记录指向本机并开启代理；SSL/TLS 加密模式 = Full
+    常用命令：docker compose -f deploy/docker-compose.yml logs -f
+              docker compose -f deploy/docker-compose.yml restart authelia   # 改 users.yml 后
+    数据在命名卷 kanboard_app-data，宿主机 server/data 不会自动迁移
 EOF
+  if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
+    info "前置网关需把 443 转发到 https://127.0.0.1:${CADDY_HTTPS_PORT}，并原样透传 Host"
+    info "nginx 模板：deploy/nginx/kanboard.conf.example"
+  fi
 }
 
 main() {
   check_prereqs
   pull_code
-  check_ports
   write_env
+  check_ports
   check_dns
   ensure_secrets
   ensure_account
