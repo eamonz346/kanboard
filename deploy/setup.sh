@@ -62,8 +62,9 @@ info() { printf '    %s\n' "$*"; }
 die() { printf '\n\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
 ask() {
-  # 有默认值的问题：非交互时直接用默认值；没有默认值的（如主域名）必须由环境变量提供
-  local prompt="$1" default="$2" override="${3:-}" answer="" hint=""
+  # 有默认值的问题：非交互时直接用默认值；没有默认值的（如主域名）必须由环境变量提供；
+  # 第 4 个参数为 1 表示可以留空（邮箱），非交互时返回空串
+  local prompt="$1" default="$2" override="${3:-}" allow_empty="${4:-0}" answer="" hint=""
   if [[ -n "$override" ]]; then
     printf '%s' "$override"
     return
@@ -75,6 +76,10 @@ ask() {
     fi
     hint="（默认 ${default}）"
   elif [[ ! -t 0 ]]; then
+    if [[ "$allow_empty" == "1" ]]; then
+      printf ''
+      return
+    fi
     die "非交互终端：请用环境变量提供「${prompt}」"
   fi
   read -r -p "    ${prompt}${hint}: " answer
@@ -342,22 +347,28 @@ ensure_account() {
   local username displayname email password hash
   username="$(ask '登录用户名（字母数字）' 'admin' "${AUTHELIA_USERNAME:-}")"
   displayname="$(ask '显示名' "$username" "${AUTHELIA_DISPLAYNAME:-}")"
-  email="$(ask '邮箱' "${username}@${BASE_DOMAIN}" "${AUTHELIA_EMAIL:-}")"
+  # 邮箱可选：Authelia 用户库只要求 password 与 displayname，留空就不写这一行
+  email="$(ask "邮箱（可留空跳过，建议 ${username}@${BASE_DOMAIN}）" '' "${AUTHELIA_EMAIL:-}" 1)"
   password="$(ask_password "${AUTHELIA_PASSWORD:-}")"
   [[ "$username" =~ ^[a-z0-9._-]{2,32}$ ]] || die "用户名只能用小写字母、数字、点、下划线、连字符"
   [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
+  if [[ -n "$email" ]]; then
+    [[ "$email" == *@* && "$email" != *[[:space:]]* ]] || die "邮箱格式不合法：${email}（留空即可跳过）"
+  fi
   (( ${#password} >= 8 )) || die "密码至少 8 位"
   hash="$(generate_hash "$password")"
   umask 077
-  cat > "$USERS_FILE" <<EOF
-users:
-  ${username}:
-    displayname: '${displayname}'
-    password: '${hash}'
-    email: '${email}'
-    groups: []
-EOF
-  info "已写入 ${USERS_FILE}（用户名 ${username}）"
+  {
+    printf 'users:\n'
+    printf '  %s:\n' "$username"
+    printf "    displayname: '%s'\n" "$displayname"
+    printf "    password: '%s'\n" "$hash"
+    if [[ -n "$email" ]]; then
+      printf "    email: '%s'\n" "$email"
+    fi
+    printf '    groups: []\n'
+  } > "$USERS_FILE"
+  info "已写入 ${USERS_FILE}（用户名 ${username}${email:+，邮箱 ${email}}）"
 }
 
 render_configs() {

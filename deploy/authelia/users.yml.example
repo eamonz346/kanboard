@@ -10,6 +10,6 @@
 #   zhangsan:
 #     displayname: '张三'
 #     password: '$argon2id$v=19$m=65536,t=3,p=4$...'
-#     email: 'zhangsan@example.com'
+#     email: 'zhangsan@example.com'   # 可选：Authelia 用户库只要求 password 与 displayname
 #     groups: []
 users: {}
