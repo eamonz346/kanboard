@@ -188,7 +188,8 @@ generate_hash() {
 
 ensure_account() {
   log "准备登录账号"
-  if [[ -f "$USERS_FILE" ]] && grep -q '\$argon2' "$USERS_FILE"; then
+  # 模板注释里的示例哈希不算数：只看非注释行
+  if [[ -f "$USERS_FILE" ]] && grep -v '^[[:space:]]*#' "$USERS_FILE" | grep -q '\$argon2'; then
     info "${USERS_FILE} 已有账号，跳过（新增账号请直接改这个文件后重启 authelia）"
     return
   fi
@@ -254,6 +255,9 @@ wait_for_services() {
       info "异常容器：$(tr '\n' ' ' <<<"$bad")"
       docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
       ls -l "${DEPLOY_DIR}/authelia" >&2 || true
+      if docker compose -f "$COMPOSE_FILE" logs authelia 2>/dev/null | grep -q 'encryption key does not appear to be valid'; then
+        info "Authelia 数据库与存储加密密钥不匹配：删除 deploy/authelia/db.sqlite3* 后重跑（会丢失 Authelia 内的会话与二次验证数据）"
+      fi
       die "启动失败，请按上方日志排查后重新执行本脚本"
     fi
     if (( total >= EXPECTED_CONTAINERS && running >= EXPECTED_CONTAINERS )); then
