@@ -93,9 +93,11 @@ ask_password() {
   else
     [[ -t 0 ]] || die "非交互终端：请用环境变量 AUTHELIA_PASSWORD 提供密码"
     read -r -s -p "    登录密码（至少 8 位，不回显）: " first
-    printf '\n'
+    # 换行必须写 stderr：本函数的 stdout 会被 password="$(ask_password ...)" 捕获，
+    # 写错流就会把换行一起哈希进密码，导致网页登录永远提示密码错误
+    printf '\n' >&2
     read -r -s -p "    再输入一次: " second
-    printf '\n'
+    printf '\n' >&2
     [[ "$first" == "$second" ]] || die "两次输入的密码不一致"
   fi
   # 终端粘贴会带进 CR / ESC 等控制符：悄悄剔除只会得到一个本人也登不进的密码，直接报错
@@ -350,6 +352,8 @@ ensure_account() {
   # 邮箱可选：Authelia 用户库只要求 password 与 displayname，留空就不写这一行
   email="$(ask "邮箱（可留空跳过，建议 ${username}@${BASE_DOMAIN}）" '' "${AUTHELIA_EMAIL:-}" 1)"
   password="$(ask_password "${AUTHELIA_PASSWORD:-}")"
+  # 兜底：命令替换捕获到的密码一旦混入换行等控制符，网页上根本输不出来，绝不能写进 users.yml
+  [[ "$password" != *[[:cntrl:]]* ]] || die "密码含控制字符（多半是粘贴带入或终端换行），未写入 users.yml"
   [[ "$username" =~ ^[a-z0-9._-]{2,32}$ ]] || die "用户名只能用小写字母、数字、点、下划线、连字符"
   [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
   if [[ -n "$email" ]]; then
