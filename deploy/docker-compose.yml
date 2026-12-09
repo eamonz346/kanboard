@@ -8,14 +8,14 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
-      PORT: '3001'
+      PORT: '3892'
       # 不要设置 AUTH_DEV_USER：留空即强制要求网关身份（开发旁路仅用于本地 pnpm dev）
     volumes:
       - app-data:/app/server/data
     networks:
       - internal
-    # 故意不发布端口：只有网关能访问 3001。
-    # 一旦把 3001 暴露给内网，任何设备都能自带 Remote-User 头冒充任意用户。
+    # 故意不发布端口：只有网关能访问 3892。
+    # 一旦把 3892 暴露给内网，任何设备都能自带 Remote-User 头冒充任意用户。
 
   authelia:
     image: authelia/authelia:4.39.28

@@ -13,7 +13,7 @@
 - **前端**：`Vite + React 18 + TypeScript + @excalidraw/excalidraw (^0.18) + socket.io-client`
 - **后端**：`Node.js (>=20) + Express + socket.io + better-sqlite3 + multer`
 - **包管理**：`pnpm`（使用 `pnpm-workspace.yaml` 管理 `shared/`、`client/`、`server/`）
-- **生产部署形态**：`pnpm build` 后，由 Express 直接托管 `client/dist`（附 SPA fallback），生产环境仅运行**单个 Node 进程**监听 `0.0.0.0:3001`，外层由 Nginx / Caddy 反代。
+- **生产部署形态**：`pnpm build` 后，由 Express 直接托管 `client/dist`（附 SPA fallback），生产环境仅运行**单个 Node 进程**监听 `0.0.0.0:3892`，外层由 Nginx / Caddy 反代。
 - **认证**：`Authelia`（forward-auth）+ `Caddy` 反代，部署文件统一放在 `deploy/`；服务端只信任网关注入的 `Remote-User` / `Remote-Name` 请求头。
 
 ### 2.2 绝对禁令
@@ -24,15 +24,15 @@
 5. **严禁“一步到位”式过度设计**：只实现当前阶段明确要求的功能，不做未授权的扩展、预留或脚手架搭建。
 6. **体积与复杂度约束**：全项目业务源码文件数控制在 **20 个以内**；单个文件不超过 **300 行**（严禁写出巨型单文件）。
 7. **纯内网字体自托管**：显式引入 `@excalidraw/excalidraw/index.css`，在前端入口设置 `window.EXCALIDRAW_ASSET_PATH = "/"`，并在构建/启动时将 Excalidraw 静态字体资源拷贝至 `client/public/`，严禁依赖外部 CDN 拉取字体。
-8. **严禁绕过网关暴露应用端口**：生产环境 `3001` 只能被反代访问（Docker 内部网络 / 防火墙），否则内网任何设备都能伪造 `Remote-User` 冒充他人。
+8. **严禁绕过网关暴露应用端口**：生产环境 `3892` 只能被反代访问（Docker 内部网络 / 防火墙），否则内网任何设备都能伪造 `Remote-User` 冒充他人。
 9. **严禁信任客户端自报身份**：用户身份一律来自网关请求头，客户端上报的昵称 / 用户名一律忽略。
 
 ---
 
 ## 3. 目录结构与端口约定
 
-- 前端开发端口固定为 `3000`（Vite 配置 `/api` 和 `/socket.io` 代理至 `3001`）。
-- 后端监听 `0.0.0.0:3001`（确保局域网内平板等设备可直接访问）。
+- 前端开发端口固定为 `3891`（Vite 配置 `/api` 和 `/socket.io` 代理至 `3892`）。
+- 后端监听 `0.0.0.0:3892`（确保局域网内平板等设备可直接访问）。
 
 ```text
 .
@@ -45,7 +45,7 @@
 │   └── protocol.ts           # 前后端共享的 REST / Socket.IO 类型契约与常量
 ├── client/
 │   ├── public/               # 托管 Excalidraw 本地静态字体资源
-│   ├── vite.config.ts        # 固定端口 3000，代理 /api 和 /socket.io 到 3001
+│   ├── vite.config.ts        # 固定端口 3891，代理 /api 和 /socket.io 到 3892
 │   └── src/
 │       ├── main.tsx          # 引入 Excalidraw CSS，设置 EXCALIDRAW_ASSET_PATH
 │       ├── App.tsx           # URL 参数 / popstate 管理 + Excalidraw 容器
@@ -195,7 +195,7 @@ Excalidraw 的 `appState` 包含大量本地瞬态字段（如 `scrollX`、`scro
 ## 8. 网关与认证部署（Phase 4）
 
 - 部署目录 `deploy/`：`docker-compose.yml`（Caddy + Authelia + app）、`Caddyfile`、`authelia/configuration.yml`、`authelia/users.yml.example`、`.env.example`。
-- 流量路径：浏览器 → Caddy（HTTPS）→ `forward_auth` 询问 Authelia → 通过后把 `Remote-User` / `Remote-Name` 等头注入请求 → 反代到 `app:3001`。
+- 流量路径：浏览器 → Caddy（HTTPS）→ `forward_auth` 询问 Authelia → 通过后把 `Remote-User` / `Remote-Name` 等头注入请求 → 反代到 `app:3892`。
 - **app 容器不发布端口**，只有 Caddy 暴露 80/443。
 - Caddy 的 `copy_headers` 必须覆盖 `Remote-User Remote-Groups Remote-Email Remote-Name` 四个头（Authelia 成功时都会返回），以覆盖客户端伪造的同名头。
 - Authelia 要求被保护的目标 URL 是 `https` / `wss`；内网没有公网证书时用 Caddy `tls internal`，并把 Caddy 根证书装到各终端。

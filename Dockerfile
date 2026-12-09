@@ -27,10 +27,10 @@ FROM node:22-bookworm-slim
 
 WORKDIR /app
 ENV NODE_ENV=production
-ENV PORT=3001
+ENV PORT=3892
 
 # pnpm 的符号链接布局是相对路径，整目录拷贝即可保持可解析
 COPY --from=build /app /app
 
-EXPOSE 3001
+EXPOSE 3892
 CMD ["node", "server/dist/index.js"]

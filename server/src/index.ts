@@ -11,7 +11,7 @@ import { closeDatabase, startDailyBackup } from './db.js';
 import { apiRouter } from './routes.js';
 import { attachSocketServer, flushAllRooms } from './socket.js';
 
-const PORT = Number(process.env.PORT ?? 3001);
+const PORT = Number(process.env.PORT ?? 3892);
 const HOST = '0.0.0.0';
 const CLIENT_DIST = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'client', 'dist');
 const CLIENT_INDEX = join(CLIENT_DIST, 'index.html');

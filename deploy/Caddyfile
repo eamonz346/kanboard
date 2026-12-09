@@ -17,7 +17,7 @@
 	}
 
 	# Socket.IO 的握手与 WebSocket 升级同样走上面的 forward_auth
-	reverse_proxy app:3001
+	reverse_proxy app:3892
 }
 
 # Authelia 登录门户
