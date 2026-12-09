@@ -2,6 +2,8 @@
 #
 # 密码必须是 argon2id 哈希，用下面命令交互式生成（不要把明文密码写进命令行）：
 #   docker run --rm -it authelia/authelia:4.39.28 authelia crypto hash generate argon2
+# 怀疑密码与哈希对不上时，用它校验（把 <哈希> 换成 password 行的值）：
+#   docker run --rm authelia/authelia:4.39.28 authelia crypto hash validate --password '你的密码' -- '<哈希>'
 #
 # 格式：
 # users:

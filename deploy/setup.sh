@@ -2,14 +2,11 @@
 #
 # 一键部署：Caddy（网关）+ Authelia（登录）+ 白板 app，全部跑在 docker compose 里。
 #
-# 用法：
-#   bash deploy/setup.sh             # 交互式，缺什么问什么
-#   bash deploy/setup.sh --no-pull   # 跳过 git pull
+# 用法：bash deploy/setup.sh [--no-pull]   # 交互式，缺什么问什么；--no-pull 跳过 git pull
 #
-# 免交互（同名环境变量优先于提示）：
-#   WHITEBOARD_DOMAIN AUTHELIA_DOMAIN TZ
-#   CADDY_HTTP_PORT CADDY_HTTPS_PORT
-#   AUTHELIA_USERNAME AUTHELIA_DISPLAYNAME AUTHELIA_EMAIL AUTHELIA_PASSWORD
+# 免交互（同名环境变量优先于提示）：WHITEBOARD_DOMAIN AUTHELIA_DOMAIN TZ
+#   CADDY_HTTP_PORT CADDY_HTTPS_PORT AUTHELIA_USERNAME AUTHELIA_DISPLAYNAME
+#   AUTHELIA_EMAIL AUTHELIA_PASSWORD
 #
 # 幂等：已生成的密钥和账号不会覆盖，可反复执行。
 set -euo pipefail
@@ -31,7 +28,7 @@ no_pull=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) no_pull=1 ;;
-    -h | --help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "未知参数：${arg}（--help 查看用法）" >&2; exit 1 ;;
   esac
 done
@@ -58,15 +55,19 @@ ask() {
 ask_password() {
   local override="${1:-}" first="" second=""
   if [[ -n "$override" ]]; then
-    printf '%s' "$override"
-    return
+    first="$override"
+  else
+    [[ -t 0 ]] || die "非交互终端：请用环境变量 AUTHELIA_PASSWORD 提供密码"
+    read -r -s -p "    登录密码（至少 8 位，不回显）: " first
+    printf '\n'
+    read -r -s -p "    再输入一次: " second
+    printf '\n'
+    [[ "$first" == "$second" ]] || die "两次输入的密码不一致"
   fi
-  [[ -t 0 ]] || die "非交互终端：请用环境变量 AUTHELIA_PASSWORD 提供密码"
-  read -r -s -p "    登录密码（至少 8 位，不回显）: " first
-  printf '\n'
-  read -r -s -p "    再输入一次: " second
-  printf '\n'
-  [[ "$first" == "$second" ]] || die "两次输入的密码不一致"
+  # 终端粘贴会带进 CR / ESC 等控制符：悄悄剔除只会得到一个本人也登不进的密码，直接报错
+  [[ "$first" != *[[:cntrl:]]* ]] || die "密码含控制字符（多半是粘贴带入），请手动逐字输入，或改用 AUTHELIA_PASSWORD"
+  # 全角数字、中文等非 ASCII 密码可用，但登录时必须一字不差
+  printf '%s' "$first" | LC_ALL=C grep -q '[^ -~]' && info "密码含非 ASCII 字符，登录时请使用完全相同的字符" >&2 || true
   printf '%s' "$first"
 }
 
@@ -81,10 +82,8 @@ check_prereqs() {
 check_ports() {
   log "检查 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 端口"
   # 重跑场景：本项目的 caddy 已经占着端口，不算冲突
-  if [[ -n "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]]; then
-    info "检测到本项目 caddy 已在运行，跳过端口检查"
-    return
-  fi
+  [[ -z "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]] \
+    || { info "检测到本项目 caddy 已在运行，跳过端口检查"; return; }
   command -v ss >/dev/null 2>&1 || { info "未找到 ss，跳过端口检查"; return; }
   local busy
   busy="$(ss -ltnp 2>/dev/null | grep -E ":(${CADDY_HTTP_PORT}|${CADDY_HTTPS_PORT})[[:space:]]" || true)"
@@ -101,10 +100,7 @@ pull_code() {
     return
   fi
   log "拉取最新代码"
-  if ! git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    info "不是 git 仓库，跳过"
-    return
-  fi
+  git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { info "不是 git 仓库，跳过"; return; }
   git -C "$ROOT_DIR" pull --ff-only || info "git pull 失败（可能有本地改动），继续使用当前代码"
 }
 
@@ -173,16 +169,22 @@ ensure_secrets() {
 }
 
 generate_hash() {
-  # 密码写进 600 权限临时文件，由容器内读取，避免明文出现在宿主机进程列表
-  local password="$1" tmp hash
-  tmp="$(mktemp)"
-  chmod 600 "$tmp"
-  printf '%s' "$password" > "$tmp"
-  # 输出是 "Digest: $argon2id$..."，取第一个以 $argon2 开头的片段
-  hash="$(docker run --rm -v "${tmp}:/pw:ro" --entrypoint sh "$AUTHELIA_IMAGE" \
-    -c 'authelia crypto hash generate argon2 --password "$(cat /pw)" --no-confirm' 2>/dev/null \
-    | tr -d '\r' | grep -oE '\$argon2[^[:space:]]+' | head -1 || true)"
-  rm -f "$tmp"
+  # 密码与哈希都放进只读挂载的临时目录，由容器内读取，避免明文出现在宿主机进程列表
+  local password="$1" dir out hash
+  dir="$(mktemp -d)"
+  printf '%s' "$password" > "${dir}/pw"
+  # 输出是 "Digest: $argon2id$..."，取第一个以 $argon2 开头的片段；失败时把容器输出打出来
+  out="$(docker run --rm -v "${dir}:/auth:ro" --entrypoint sh "$AUTHELIA_IMAGE" \
+    -c 'authelia crypto hash generate argon2 --password "$(cat /auth/pw)" --no-confirm' 2>&1 | tr -d '\r' || true)"
+  hash="$(grep -oE '\$argon2[^[:space:]]+' <<<"$out" | head -1 || true)"
+  [[ -n "$hash" ]] || { printf '%s\n' "$out" >&2; rm -rf "$dir"; die "生成密码哈希失败（上方是容器输出）"; }
+  # 自检：哈希必须能被同一密码校验通过，否则宁可失败也不写入一个登不进的账号
+  printf '%s' "$hash" > "${dir}/hash"
+  out="$(docker run --rm -v "${dir}:/auth:ro" --entrypoint sh "$AUTHELIA_IMAGE" \
+    -c 'authelia crypto hash validate --password "$(cat /auth/pw)" -- "$(cat /auth/hash)"' 2>&1 | tr -d '\r' || true)"
+  rm -rf "$dir"
+  grep -q 'password matches the digest' <<<"$out" \
+    || { printf '%s\n' "$out" >&2; die "哈希自检失败（上方是容器输出），未写入 users.yml"; }
   printf '%s' "$hash"
 }
 
@@ -202,7 +204,6 @@ ensure_account() {
   [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
   (( ${#password} >= 8 )) || die "密码至少 8 位"
   hash="$(generate_hash "$password")"
-  [[ -n "$hash" ]] || die "生成密码哈希失败，可手动执行：docker run --rm -it ${AUTHELIA_IMAGE} authelia crypto hash generate argon2"
   umask 077
   cat > "$USERS_FILE" <<EOF
 users:
@@ -255,9 +256,8 @@ wait_for_services() {
       info "异常容器：$(tr '\n' ' ' <<<"$bad")"
       docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
       ls -l "${DEPLOY_DIR}/authelia" >&2 || true
-      if docker compose -f "$COMPOSE_FILE" logs authelia 2>/dev/null | grep -q 'encryption key does not appear to be valid'; then
-        info "Authelia 数据库与存储加密密钥不匹配：删除 deploy/authelia/db.sqlite3* 后重跑（会丢失 Authelia 内的会话与二次验证数据）"
-      fi
+      docker compose -f "$COMPOSE_FILE" logs authelia 2>/dev/null | grep -q 'encryption key does not appear to be valid' \
+        && info "Authelia 数据库与存储加密密钥不匹配：删除 deploy/authelia/db.sqlite3* 后重跑（会丢失会话与二次验证数据）" || true
       die "启动失败，请按上方日志排查后重新执行本脚本"
     fi
     if (( total >= EXPECTED_CONTAINERS && running >= EXPECTED_CONTAINERS )); then
@@ -278,9 +278,7 @@ print_summary() {
               docker compose -f deploy/docker-compose.yml restart authelia   # 改 users.yml 后
     数据在命名卷 kanboard_app-data，宿主机 server/data 不会自动迁移
 EOF
-  if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
-    info "前置网关需把 443 转发到 https://127.0.0.1:${CADDY_HTTPS_PORT}，并原样透传 Host"
-  fi
+  [[ "$CADDY_HTTPS_PORT" == "443" ]] || info "前置网关需把 443 转发到 https://127.0.0.1:${CADDY_HTTPS_PORT}，并原样透传 Host"
 }
 
 main() {

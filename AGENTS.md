@@ -178,7 +178,7 @@ Excalidraw 的 `appState` 包含大量本地瞬态字段（如 `scrollX`、`scro
 ### 6.3 工程纪律与安全
 - **密钥零硬编码**：代码、配置、文档、测试、日志中不得出现明文密钥；一律走环境变量，日志对鉴权头脱敏。
 - **敏感文件不入库**：`.env*`（含 `.env.local`）、`server/data/` 与构建产物必须加入 `.gitignore`。
-- **认证密钥**：Authelia 的 `AUTHELIA_JWT_SECRET` / `AUTHELIA_SESSION_SECRET` / `AUTHELIA_STORAGE_ENCRYPTION_KEY` 与域名放 `deploy/.env`（已 gitignore）；`deploy/authelia/users.yml` 只存哈希后的密码，同样不入库。
+- **认证密钥**：Authelia 三个密钥用 `*_FILE` 指向 `deploy/secrets/` 下由 `authelia crypto rand` 生成的 600 权限文件（`AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE` / `AUTHELIA_SESSION_SECRET_FILE` / `AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE`，已 gitignore），域名与端口放 `deploy/.env`；`deploy/authelia/users.yml` 只存哈希后的密码，同样不入库。
 - **提交规范**：遵循 Conventional Commits（如 `feat(client): ...`、`fix(server): ...`）。
 
 ---

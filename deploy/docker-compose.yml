@@ -23,7 +23,8 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       # 三个敏感值走文件注入（官方推荐），文件由 authelia crypto rand 生成
-      AUTHELIA_JWT_SECRET_FILE: /secrets/jwt_secret.txt
+      # 4.38 起 AUTHELIA_JWT_SECRET_FILE 已弃用（会打警告），换成新键名
+      AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET_FILE: /secrets/jwt_secret.txt
       AUTHELIA_SESSION_SECRET_FILE: /secrets/session_secret.txt
       AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /secrets/storage_encryption_key.txt
     volumes:
