@@ -194,9 +194,9 @@ Excalidraw 的 `appState` 包含大量本地瞬态字段（如 `scrollX`、`scro
 
 ## 8. 网关与认证部署（Phase 4）
 
-- 部署目录 `deploy/`：`docker-compose.yml`（Caddy + Authelia + app）、`Caddyfile`、`authelia/configuration.yml`、`authelia/users.yml.example`、`.env.example`。
+- 部署目录 `deploy/`：`docker-compose.yml`（Caddy + Authelia + app）、`Caddyfile`、`setup.sh`（一键部署）、`authelia/configuration.yml.example`、`authelia/users.yml.example`、`nginx/kanboard.conf.example`、`.env.example`；域名相关的 `authelia/configuration.yml`、`nginx/kanboard.conf`、`.env` 由 `setup.sh` 按环境生成，均不入库。
 - 流量路径：浏览器 → Caddy（HTTPS）→ `forward_auth` 询问 Authelia → 通过后把 `Remote-User` / `Remote-Name` 等头注入请求 → 反代到 `app:3892`。
-- **app 容器不发布端口**，只有 Caddy 暴露 80/443。
+- **app 容器不发布端口**，只有 Caddy 暴露网关端口（默认 80/443，可用 `CADDY_HTTP_PORT` / `CADDY_HTTPS_PORT` 覆盖；宿主机已有 nginx 时改用 8080/8443 并由 nginx 反代）。
 - Caddy 的 `copy_headers` 必须覆盖 `Remote-User Remote-Groups Remote-Email Remote-Name` 四个头（Authelia 成功时都会返回），以覆盖客户端伪造的同名头。
 - Authelia 要求被保护的目标 URL 是 `https` / `wss`；内网没有公网证书时用 Caddy `tls internal`，并把 Caddy 根证书装到各终端。
 - 本地开发：`AUTH_DEV_USER=<昵称> pnpm dev` 走旁路，不需要网关；生产环境必须不设置该变量。

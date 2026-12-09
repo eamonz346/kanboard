@@ -1,10 +1,10 @@
-# Authelia 4.39.x 配置。
+# Authelia 4.39.x 配置模板。
 #
-# 改域名时要同步改这 3 处：
-#   1) access_control.rules[0].domain
-#   2) session.cookies[0].domain（白板与登录门户的公共父域）
-#   3) session.cookies[0].authelia_url / default_redirection_url
-# 并与 deploy/.env 的 WHITEBOARD_DOMAIN、AUTHELIA_DOMAIN 保持一致。
+# 不要直接改这个文件：deploy/setup.sh 会用 deploy/.env 里的域名把它渲染成
+# configuration.yml（已 gitignore）。占位符：
+#   __WHITEBOARD_DOMAIN__  受保护的白板域名
+#   __AUTHELIA_DOMAIN__    登录门户域名
+#   __COOKIE_DOMAIN__      两者的公共父域（会话 cookie 作用域）
 
 server:
   address: 'tcp://0.0.0.0:9091'
@@ -36,7 +36,7 @@ access_control:
   default_policy: 'deny'
   rules:
     # 登录一次即可访问；需要更强保护时改成 two_factor（需先配置二次验证方式）
-    - domain: 'kanb.zhiyin.monster'
+    - domain: '__WHITEBOARD_DOMAIN__'
       policy: 'one_factor'
 
 session:
@@ -44,9 +44,9 @@ session:
   inactivity: '8h'
   expiration: '24h'
   cookies:
-    - domain: 'zhiyin.monster'
-      authelia_url: 'https://auth.zhiyin.monster'
-      default_redirection_url: 'https://kanb.zhiyin.monster'
+    - domain: '__COOKIE_DOMAIN__'
+      authelia_url: 'https://__AUTHELIA_DOMAIN__'
+      default_redirection_url: 'https://__WHITEBOARD_DOMAIN__'
 
 storage:
   local:

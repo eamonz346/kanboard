@@ -6,6 +6,8 @@ dist/
 server/data/
 deploy/secrets/
 deploy/authelia/users.yml
+deploy/authelia/configuration.yml
+deploy/nginx/kanboard.conf
 deploy/authelia/notification.txt
 deploy/authelia/db.sqlite3*
 client/public/fonts/

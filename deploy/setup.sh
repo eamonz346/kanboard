@@ -78,17 +78,6 @@ check_prereqs() {
   info "docker 与 compose 就绪"
 }
 
-port_busy() {
-  local port="$1"
-  if command -v ss >/dev/null 2>&1; then
-    [[ -n "$(ss -ltnH "sport = :${port}" 2>/dev/null || true)" ]]
-  elif command -v netstat >/dev/null 2>&1; then
-    netstat -ltn 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"
-  else
-    return 1
-  fi
-}
-
 check_ports() {
   log "检查 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 端口"
   # 重跑场景：本项目的 caddy 已经占着端口，不算冲突
@@ -96,16 +85,12 @@ check_ports() {
     info "检测到本项目 caddy 已在运行，跳过端口检查"
     return
   fi
-  local port busy=()
-  for port in "$CADDY_HTTP_PORT" "$CADDY_HTTPS_PORT"; do
-    if port_busy "$port"; then
-      busy+=("$port")
-    fi
-  done
-  if (( ${#busy[@]} > 0 )); then
-    info "被占用：${busy[*]}"
-    ss -ltnp 2>/dev/null | grep -E ":(${CADDY_HTTP_PORT}|${CADDY_HTTPS_PORT})\b" || true
-    die "请先释放 ${busy[*]}，再重新执行本脚本"
+  command -v ss >/dev/null 2>&1 || { info "未找到 ss，跳过端口检查"; return; }
+  local busy
+  busy="$(ss -ltnp 2>/dev/null | grep -E ":(${CADDY_HTTP_PORT}|${CADDY_HTTPS_PORT})[[:space:]]" || true)"
+  if [[ -n "$busy" ]]; then
+    while IFS= read -r line; do info "$line"; done <<<"$busy"
+    die "请先释放 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT}，再重新执行本脚本"
   fi
   info "${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 空闲"
 }
@@ -125,17 +110,20 @@ pull_code() {
 
 write_env() {
   log "配置域名与端口"
-  # 已有的 .env 只用来取默认值，变量本身可能来自外部环境
+  # 优先级：外部环境变量 > 已有 .env > 交互输入 / 默认值
+  local env_whiteboard="${WHITEBOARD_DOMAIN:-}" env_authelia="${AUTHELIA_DOMAIN:-}" env_tz="${TZ:-}"
+  local env_http="${CADDY_HTTP_PORT:-}" env_https="${CADDY_HTTPS_PORT:-}" env_cookie="${COOKIE_DOMAIN:-}"
   if [[ -f "$ENV_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$ENV_FILE"
   fi
-  local whiteboard authelia tz http_port https_port port
-  whiteboard="$(ask '白板域名' 'kanb.example.com' "${WHITEBOARD_DOMAIN:-}")"
-  authelia="$(ask '登录门户域名' "auth.${whiteboard}" "${AUTHELIA_DOMAIN:-}")"
-  tz="$(ask '时区' 'Asia/Shanghai' "${TZ:-}" 1)"
-  http_port="$(ask 'Caddy 宿主机 HTTP 端口' '80' "${CADDY_HTTP_PORT:-}")"
-  https_port="$(ask 'Caddy 宿主机 HTTPS 端口' '443' "${CADDY_HTTPS_PORT:-}")"
+  local whiteboard authelia tz http_port https_port cookie_domain port
+  whiteboard="$(ask '白板域名' 'kanb.example.com' "${env_whiteboard:-${WHITEBOARD_DOMAIN:-}}")"
+  authelia="$(ask '登录门户域名' "auth.${whiteboard}" "${env_authelia:-${AUTHELIA_DOMAIN:-}}")"
+  tz="$(ask '时区' 'Asia/Shanghai' "${env_tz:-${TZ:-}}" 1)"
+  http_port="$(ask 'Caddy 宿主机 HTTP 端口' '80' "${env_http:-${CADDY_HTTP_PORT:-}}")"
+  https_port="$(ask 'Caddy 宿主机 HTTPS 端口' '443' "${env_https:-${CADDY_HTTPS_PORT:-}}")"
+  cookie_domain="$(ask '会话 cookie 父域（须同时覆盖两个域名）' "${authelia#*.}" "${env_cookie:-${COOKIE_DOMAIN:-}}" 1)"
   [[ "$whiteboard" =~ $DOMAIN_PATTERN ]] || die "白板域名不合法：${whiteboard}"
   [[ "$authelia" =~ $DOMAIN_PATTERN ]] || die "登录门户域名不合法：${authelia}"
   [[ "$whiteboard" != "$authelia" ]] || die "白板域名与登录门户域名不能相同"
@@ -143,6 +131,7 @@ write_env() {
     [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "端口不合法：${port}"
   done
   [[ "$http_port" != "$https_port" ]] || die "HTTP 与 HTTPS 端口不能相同"
+  [[ "$whiteboard" == *".$cookie_domain" && "$authelia" == *".$cookie_domain" ]] || die "cookie 父域 ${cookie_domain} 必须同时覆盖 ${whiteboard} 与 ${authelia}"
   umask 077
   cat > "$ENV_FILE" <<EOF
 WHITEBOARD_DOMAIN=${whiteboard}
@@ -150,41 +139,34 @@ AUTHELIA_DOMAIN=${authelia}
 TZ=${tz}
 CADDY_HTTP_PORT=${http_port}
 CADDY_HTTPS_PORT=${https_port}
+COOKIE_DOMAIN=${cookie_domain}
 EOF
   info "已写入 ${ENV_FILE}"
   WHITEBOARD_DOMAIN="$whiteboard"
   AUTHELIA_DOMAIN="$authelia"
   CADDY_HTTP_PORT="$http_port"
   CADDY_HTTPS_PORT="$https_port"
-}
-
-check_dns() {
-  log "检查域名解析（仅提示，不阻塞）"
-  local host ips
-  for host in "$WHITEBOARD_DOMAIN" "$AUTHELIA_DOMAIN"; do
-    ips="$({ getent ahosts "$host" 2>/dev/null || dig +short "$host" 2>/dev/null; } | awk '{print $1}' | sort -u | head -3 | tr '\n' ' ')"
-    if [[ -z "$ips" ]]; then
-      info "${host} 尚未解析 —— 请在 Cloudflare 加 A 记录指向本机并开启代理"
-    else
-      info "${host} → ${ips}"
-    fi
-  done
+  COOKIE_DOMAIN="$cookie_domain"
 }
 
 ensure_secrets() {
   log "准备 Authelia 密钥"
   mkdir -p "$SECRETS_DIR"
   chmod 700 "$SECRETS_DIR"
-  local name file
+  local name file value err re='^[A-Za-z0-9]{20,}$'
   for name in "${SECRET_NAMES[@]}"; do
     file="${SECRETS_DIR}/${name}.txt"
-    if [[ -s "$file" ]] && grep -qE '^[A-Za-z0-9]{20,}$' "$file"; then
+    if [[ -s "$file" ]] && grep -qE "$re" "$file"; then
       info "${name}.txt 已存在，跳过"
       continue
     fi
-    docker run --rm "$AUTHELIA_IMAGE" authelia crypto rand --length "$SECRET_LENGTH" > "$file" \
-      || die "生成 ${name} 失败（docker 能拉取 ${AUTHELIA_IMAGE} 吗？）"
-    grep -qE '^[A-Za-z0-9]{20,}$' "$file" || die "${name}.txt 内容异常，请检查后重试"
+    # authelia crypto rand 的输出是 "Random Value: <值>"，只取冒号后的值
+    err="$(mktemp)"
+    value="$(docker run --rm "$AUTHELIA_IMAGE" authelia crypto rand --length "$SECRET_LENGTH" 2>"$err" \
+      | sed -n 's/^Random Value: //p' | head -1 || true)"
+    [[ "$value" =~ $re ]] || { cat "$err" >&2; rm -f "$err"; die "生成 ${name} 失败（docker 能拉取 ${AUTHELIA_IMAGE} 吗？）"; }
+    rm -f "$err"
+    printf '%s' "$value" > "$file"
     chmod 600 "$file"
     info "${name}.txt 已生成"
   done
@@ -196,9 +178,10 @@ generate_hash() {
   tmp="$(mktemp)"
   chmod 600 "$tmp"
   printf '%s' "$password" > "$tmp"
+  # 输出是 "Digest: $argon2id$..."，取第一个以 $argon2 开头的片段
   hash="$(docker run --rm -v "${tmp}:/pw:ro" --entrypoint sh "$AUTHELIA_IMAGE" \
     -c 'authelia crypto hash generate argon2 --password "$(cat /pw)" --no-confirm' 2>/dev/null \
-    | tr -d '\r' | grep -m1 '^\$argon2' || true)"
+    | tr -d '\r' | grep -oE '\$argon2[^[:space:]]+' | head -1 || true)"
   rm -f "$tmp"
   printf '%s' "$hash"
 }
@@ -229,6 +212,24 @@ users:
     groups: []
 EOF
   info "已写入 ${USERS_FILE}（用户名 ${username}）"
+}
+
+render_configs() {
+  log "生成配置文件"
+  local authelia_dir="${DEPLOY_DIR}/authelia" nginx_dir="${DEPLOY_DIR}/nginx"
+  [[ -f "${authelia_dir}/configuration.yml.example" ]] || die "找不到 ${authelia_dir}/configuration.yml.example"
+  sed -e "s/__WHITEBOARD_DOMAIN__/${WHITEBOARD_DOMAIN}/g" \
+      -e "s/__AUTHELIA_DOMAIN__/${AUTHELIA_DOMAIN}/g" \
+      -e "s/__COOKIE_DOMAIN__/${COOKIE_DOMAIN}/g" \
+      "${authelia_dir}/configuration.yml.example" > "${authelia_dir}/configuration.yml"
+  info "已生成 authelia/configuration.yml"
+  if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
+    sed -e "s/__WHITEBOARD_DOMAIN__/${WHITEBOARD_DOMAIN}/g" \
+        -e "s/__AUTHELIA_DOMAIN__/${AUTHELIA_DOMAIN}/g" \
+        -e "s/__CADDY_HTTPS_PORT__/${CADDY_HTTPS_PORT}/g" \
+        "${nginx_dir}/kanboard.conf.example" > "${nginx_dir}/kanboard.conf"
+    info "已生成 nginx/kanboard.conf：拷到 /etc/nginx/sites-enabled/ 后 nginx -t && systemctl reload nginx"
+  fi
 }
 
 start_stack() {
@@ -273,7 +274,6 @@ print_summary() {
 EOF
   if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
     info "前置网关需把 443 转发到 https://127.0.0.1:${CADDY_HTTPS_PORT}，并原样透传 Host"
-    info "nginx 模板：deploy/nginx/kanboard.conf.example"
   fi
 }
 
@@ -282,9 +282,9 @@ main() {
   pull_code
   write_env
   check_ports
-  check_dns
   ensure_secrets
   ensure_account
+  render_configs
   start_stack
   wait_for_services
   print_summary
