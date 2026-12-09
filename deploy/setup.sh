@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+#
+# 一键部署：Caddy（网关）+ Authelia（登录）+ 白板 app，全部跑在 docker compose 里。
+#
+# 用法：
+#   bash deploy/setup.sh             # 交互式，缺什么问什么
+#   bash deploy/setup.sh --no-pull   # 跳过 git pull
+#
+# 免交互（同名环境变量优先于提示）：
+#   WHITEBOARD_DOMAIN AUTHELIA_DOMAIN TZ
+#   AUTHELIA_USERNAME AUTHELIA_DISPLAYNAME AUTHELIA_EMAIL AUTHELIA_PASSWORD
+#
+# 幂等：已生成的密钥和账号不会覆盖，可反复执行。
+set -euo pipefail
+
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+readonly DEPLOY_DIR="${ROOT_DIR}/deploy"
+readonly COMPOSE_FILE="${DEPLOY_DIR}/docker-compose.yml"
+readonly ENV_FILE="${DEPLOY_DIR}/.env"
+readonly SECRETS_DIR="${DEPLOY_DIR}/secrets"
+readonly USERS_FILE="${DEPLOY_DIR}/authelia/users.yml"
+readonly AUTHELIA_IMAGE="authelia/authelia:4.39.28"
+readonly SECRET_NAMES=(jwt_secret session_secret storage_encryption_key)
+readonly SECRET_LENGTH=64
+readonly DOMAIN_PATTERN='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+readonly EXPECTED_CONTAINERS=3
+
+no_pull=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-pull) no_pull=1 ;;
+    -h | --help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *) echo "未知参数：${arg}（--help 查看用法）" >&2; exit 1 ;;
+  esac
+done
+
+log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+die() { printf '\n\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
+ask() {
+  local prompt="$1" default="$2" override="${3:-}" optional="${4:-0}" answer=""
+  if [[ -n "$override" ]]; then
+    printf '%s' "$override"
+    return
+  fi
+  if [[ ! -t 0 ]]; then
+    # optional=1：非交互终端直接用默认值，不阻塞自动化
+    [[ "$optional" == "1" ]] && { printf '%s' "$default"; return; }
+    die "非交互终端：请用环境变量提供「${prompt}」"
+  fi
+  read -r -p "    ${prompt}（默认 ${default}）: " answer
+  printf '%s' "${answer:-$default}"
+}
+
+ask_password() {
+  local override="${1:-}" first="" second=""
+  if [[ -n "$override" ]]; then
+    printf '%s' "$override"
+    return
+  fi
+  [[ -t 0 ]] || die "非交互终端：请用环境变量 AUTHELIA_PASSWORD 提供密码"
+  read -r -s -p "    登录密码（至少 8 位，不回显）: " first
+  printf '\n'
+  read -r -s -p "    再输入一次: " second
+  printf '\n'
+  [[ "$first" == "$second" ]] || die "两次输入的密码不一致"
+  printf '%s' "$first"
+}
+
+check_prereqs() {
+  log "检查环境"
+  command -v docker >/dev/null 2>&1 || die "未找到 docker"
+  docker compose version >/dev/null 2>&1 || die "未找到 docker compose v2（docker compose version）"
+  [[ -f "$COMPOSE_FILE" ]] || die "找不到 ${COMPOSE_FILE}，请在仓库目录内执行"
+  info "docker 与 compose 就绪"
+}
+
+port_busy() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    [[ -n "$(ss -ltnH "sport = :${port}" 2>/dev/null || true)" ]]
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -ltn 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"
+  else
+    return 1
+  fi
+}
+
+check_ports() {
+  log "检查 80 / 443 端口"
+  # 重跑场景：本项目的 caddy 已经占着 80/443，不算冲突
+  if [[ -n "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]]; then
+    info "检测到本项目 caddy 已在运行，跳过端口检查"
+    return
+  fi
+  local port busy=()
+  for port in 80 443; do
+    if port_busy "$port"; then
+      busy+=("$port")
+    fi
+  done
+  if (( ${#busy[@]} > 0 )); then
+    info "被占用：${busy[*]}"
+    ss -ltnp 2>/dev/null | grep -E ':(80|443)\b' || true
+    die "请先释放 ${busy[*]}（Cloudflare Full 模式回源必须走 443），再重新执行本脚本"
+  fi
+  info "80 / 443 空闲"
+}
+
+pull_code() {
+  if (( no_pull == 1 )); then
+    info "已跳过 git pull"
+    return
+  fi
+  log "拉取最新代码"
+  if ! git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    info "不是 git 仓库，跳过"
+    return
+  fi
+  git -C "$ROOT_DIR" pull --ff-only || info "git pull 失败（可能有本地改动），继续使用当前代码"
+}
+
+write_env() {
+  log "配置域名"
+  # 已有的 .env 只用来取默认值，变量本身可能来自外部环境
+  if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+  fi
+  local whiteboard authelia tz
+  whiteboard="$(ask '白板域名' 'kanb.example.com' "${WHITEBOARD_DOMAIN:-}")"
+  authelia="$(ask '登录门户域名' "auth.${whiteboard}" "${AUTHELIA_DOMAIN:-}")"
+  tz="$(ask '时区' 'Asia/Shanghai' "${TZ:-}" 1)"
+  [[ "$whiteboard" =~ $DOMAIN_PATTERN ]] || die "白板域名不合法：${whiteboard}"
+  [[ "$authelia" =~ $DOMAIN_PATTERN ]] || die "登录门户域名不合法：${authelia}"
+  [[ "$whiteboard" != "$authelia" ]] || die "白板域名与登录门户域名不能相同"
+  umask 077
+  cat > "$ENV_FILE" <<EOF
+WHITEBOARD_DOMAIN=${whiteboard}
+AUTHELIA_DOMAIN=${authelia}
+TZ=${tz}
+EOF
+  info "已写入 ${ENV_FILE}"
+  WHITEBOARD_DOMAIN="$whiteboard"
+  AUTHELIA_DOMAIN="$authelia"
+}
+
+resolve_ips() {
+  local host="$1"
+  if command -v getent >/dev/null 2>&1; then
+    getent ahosts "$host" 2>/dev/null | awk '{print $1}' | sort -u | head -3 | tr '\n' ' '
+  elif command -v dig >/dev/null 2>&1; then
+    dig +short "$host" 2>/dev/null | head -3 | tr '\n' ' '
+  fi
+}
+
+check_dns() {
+  log "检查域名解析（仅提示，不阻塞）"
+  local host ips
+  for host in "$WHITEBOARD_DOMAIN" "$AUTHELIA_DOMAIN"; do
+    ips="$(resolve_ips "$host")"
+    if [[ -z "$ips" ]]; then
+      info "${host} 尚未解析 —— 请在 Cloudflare 加 A 记录指向本机并开启代理"
+    else
+      info "${host} → ${ips}"
+    fi
+  done
+}
+
+ensure_secrets() {
+  log "准备 Authelia 密钥"
+  mkdir -p "$SECRETS_DIR"
+  chmod 700 "$SECRETS_DIR"
+  local name file
+  for name in "${SECRET_NAMES[@]}"; do
+    file="${SECRETS_DIR}/${name}.txt"
+    if [[ -s "$file" ]] && grep -qE '^[A-Za-z0-9]{20,}$' "$file"; then
+      info "${name}.txt 已存在，跳过"
+      continue
+    fi
+    docker run --rm "$AUTHELIA_IMAGE" authelia crypto rand --length "$SECRET_LENGTH" > "$file" \
+      || die "生成 ${name} 失败（docker 能拉取 ${AUTHELIA_IMAGE} 吗？）"
+    grep -qE '^[A-Za-z0-9]{20,}$' "$file" || die "${name}.txt 内容异常，请检查后重试"
+    chmod 600 "$file"
+    info "${name}.txt 已生成"
+  done
+}
+
+generate_hash() {
+  # 密码写进 600 权限临时文件，由容器内读取，避免明文出现在宿主机进程列表
+  local password="$1" tmp hash
+  tmp="$(mktemp)"
+  chmod 600 "$tmp"
+  printf '%s' "$password" > "$tmp"
+  hash="$(docker run --rm -v "${tmp}:/pw:ro" --entrypoint sh "$AUTHELIA_IMAGE" \
+    -c 'authelia crypto hash generate argon2 --password "$(cat /pw)" --no-confirm' 2>/dev/null \
+    | tr -d '\r' | grep -m1 '^\$argon2' || true)"
+  rm -f "$tmp"
+  printf '%s' "$hash"
+}
+
+ensure_account() {
+  log "准备登录账号"
+  if [[ -f "$USERS_FILE" ]] && grep -q '\$argon2' "$USERS_FILE"; then
+    info "${USERS_FILE} 已有账号，跳过（新增账号请直接改这个文件后重启 authelia）"
+    return
+  fi
+  local username displayname email password hash
+  username="$(ask '登录用户名（字母数字）' 'admin' "${AUTHELIA_USERNAME:-}")"
+  displayname="$(ask '显示名' "$username" "${AUTHELIA_DISPLAYNAME:-}")"
+  email="$(ask '邮箱' "${username}@${WHITEBOARD_DOMAIN}" "${AUTHELIA_EMAIL:-}")"
+  password="$(ask_password "${AUTHELIA_PASSWORD:-}")"
+  [[ "$username" =~ ^[a-z0-9._-]{2,32}$ ]] || die "用户名只能用小写字母、数字、点、下划线、连字符"
+  [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
+  (( ${#password} >= 8 )) || die "密码至少 8 位"
+  hash="$(generate_hash "$password")"
+  [[ -n "$hash" ]] || die "生成密码哈希失败，可手动执行：docker run --rm -it ${AUTHELIA_IMAGE} authelia crypto hash generate argon2"
+  umask 077
+  cat > "$USERS_FILE" <<EOF
+users:
+  ${username}:
+    displayname: '${displayname}'
+    password: '${hash}'
+    email: '${email}'
+    groups: []
+EOF
+  info "已写入 ${USERS_FILE}（用户名 ${username}）"
+}
+
+start_stack() {
+  log "启动容器"
+  docker compose -f "$COMPOSE_FILE" up -d --build
+}
+
+wait_for_services() {
+  log "等待服务就绪"
+  local attempt ids states total running bad
+  for attempt in 1 2 3 4 5 6; do
+    sleep 5
+    ids="$(docker compose -f "$COMPOSE_FILE" ps -a -q 2>/dev/null || true)"
+    [[ -n "$ids" ]] || continue
+    # shellcheck disable=SC2086
+    states="$(docker inspect --format '{{.Name}} {{.State.Status}}' $ids 2>/dev/null || true)"
+    total="$(grep -c . <<<"$states" || true)"
+    running="$(grep -c ' running$' <<<"$states" || true)"
+    bad="$(grep -vE ' (running|created)$' <<<"$states" || true)"
+    if [[ -n "$bad" ]]; then
+      info "异常容器："
+      while IFS= read -r line; do info "$line"; done <<<"$bad"
+      docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
+      die "启动失败，请按上方日志排查后重新执行本脚本"
+    fi
+    if (( total >= EXPECTED_CONTAINERS && running >= EXPECTED_CONTAINERS )); then
+      info "app / authelia / caddy 均在运行"
+      return
+    fi
+  done
+  docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
+  die "等待 30 秒后服务仍未全部就绪，请按上方日志排查"
+}
+
+print_summary() {
+  log "部署完成"
+  cat <<EOF
+    白板地址：https://${WHITEBOARD_DOMAIN}
+    登录门户：https://${AUTHELIA_DOMAIN}
+
+    Cloudflare 侧必须满足（脚本无法代劳）：
+      1) ${WHITEBOARD_DOMAIN} 与 ${AUTHELIA_DOMAIN} 的 A 记录都指向本机，且开启代理（橙云）
+      2) SSL/TLS → 加密模式 = Full（Flexible 会重定向死循环，Full (strict) 会报 526）
+
+    常用命令：
+      docker compose -f deploy/docker-compose.yml logs -f
+      docker compose -f deploy/docker-compose.yml restart authelia   # 改 users.yml 后必须重启
+
+    数据在命名卷 kanboard_app-data；宿主机 server/data 不会自动迁移，需要时手动拷贝。
+EOF
+}
+
+main() {
+  check_prereqs
+  pull_code
+  check_ports
+  write_env
+  check_dns
+  ensure_secrets
+  ensure_account
+  start_stack
+  wait_for_services
+  print_summary
+}
+
+main
