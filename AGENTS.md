@@ -22,7 +22,7 @@
 3. **严禁手写底层协议**：必须使用 `socket.io` 和 `express`，严禁手写 WebSocket 帧解析或原生 HTTP 路由。
 4. **严禁引入 Service Worker / PWA**：避免发版后移动端/平板因旧缓存导致白屏或静态资源 404。
 5. **严禁“一步到位”式过度设计**：只实现当前阶段明确要求的功能，不做未授权的扩展、预留或脚手架搭建。
-6. **体积与复杂度约束**：全项目业务源码文件数控制在 **20 个以内**；单个文件不超过 **300 行**（严禁写出巨型单文件）。
+6. **体积与复杂度约束**：全项目业务源码（`client/`、`server/`、`shared/`）文件数控制在 **20 个以内**；单个文件不超过 **300 行**（严禁写出巨型单文件）。`deploy/` 下的部署脚本属于运维工具，不受 300 行限制，但仍须按职责分段、保持可读。
 7. **纯内网字体自托管**：显式引入 `@excalidraw/excalidraw/index.css`，在前端入口设置 `window.EXCALIDRAW_ASSET_PATH = "/"`，并在构建/启动时将 Excalidraw 静态字体资源拷贝至 `client/public/`，严禁依赖外部 CDN 拉取字体。
 8. **严禁绕过网关暴露应用端口**：生产环境 `3892` 只能被反代访问（Docker 内部网络 / 防火墙），否则内网任何设备都能伪造 `Remote-User` 冒充他人。
 9. **严禁信任客户端自报身份**：用户身份一律来自网关请求头，客户端上报的昵称 / 用户名一律忽略。
@@ -194,9 +194,10 @@ Excalidraw 的 `appState` 包含大量本地瞬态字段（如 `scrollX`、`scro
 
 ## 8. 网关与认证部署（Phase 4）
 
-- 部署目录 `deploy/`：`docker-compose.yml`（Caddy + Authelia + app）、`Caddyfile`、`setup.sh`（一键部署）、`authelia/configuration.yml.example`、`authelia/users.yml.example`、`nginx/kanboard.conf.example`、`.env.example`；域名相关的 `authelia/configuration.yml`、`nginx/kanboard.conf`、`.env` 由 `setup.sh` 按环境生成，均不入库。
+- 部署目录 `deploy/`：`docker-compose.yml`（Caddy + Authelia + app）、`Caddyfile`、`setup.sh`（一键部署：自动装依赖 → 问主域名与子域（默认 `kanboard` / `auth`）→ 扫描并随机取空闲端口 → 构建启动容器 → 生成自签证书并配置 / reload nginx → 验证网关）、`authelia/configuration.yml.example`、`authelia/users.yml.example`、`nginx/kanboard.conf.example`、`.env.example`；域名相关的 `authelia/configuration.yml`、`nginx/kanboard.conf`、`.env` 由 `setup.sh` 按环境生成，均不入库。
 - 流量路径：浏览器 → Caddy（HTTPS）→ `forward_auth` 询问 Authelia → 通过后把 `Remote-User` / `Remote-Name` 等头注入请求 → 反代到 `app:3892`。
-- **app 容器不发布端口**，只有 Caddy 暴露网关端口（默认 80/443，可用 `CADDY_HTTP_PORT` / `CADDY_HTTPS_PORT` 覆盖；宿主机已有 nginx 时改用 8080/8443 并由 nginx 反代）。
+- **app 容器不发布端口**，只有 Caddy 暴露网关端口：默认由 `setup.sh` 扫描并各随机取一个空闲端口（20000–60000，可用 `CADDY_HTTP_PORT` / `CADDY_HTTPS_PORT` 覆盖）；宿主机 nginx 占用 80/443 并反代到 `https://127.0.0.1:<CADDY_HTTPS_PORT>`，此时 Caddy 不得用 80/443。设 `SKIP_NGINX=1` 则不配 nginx，Caddy 可直接用 80/443。
+- **证书**：`setup.sh` 用 openssl 生成自签证书（SAN 含两个域名，`/etc/ssl/certs/kanboard.crt`，已存在则不覆盖），只兼容 Cloudflare **Full**；要 Full (strict) 需换成 Cloudflare Origin CA 证书。
 - Caddy 的 `copy_headers` 必须覆盖 `Remote-User Remote-Groups Remote-Email Remote-Name` 四个头（Authelia 成功时都会返回），以覆盖客户端伪造的同名头。
 - Authelia 要求被保护的目标 URL 是 `https` / `wss`；内网没有公网证书时用 Caddy `tls internal`，并把 Caddy 根证书装到各终端。
 - 本地开发：`AUTH_DEV_USER=<昵称> pnpm dev` 走旁路，不需要网关；生产环境必须不设置该变量。

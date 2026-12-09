@@ -3,11 +3,10 @@
 # deploy/setup.sh 会用 deploy/.env 里的域名与端口把它渲染成同目录的 kanboard.conf
 # （已 gitignore），占位符：__WHITEBOARD_DOMAIN__ __AUTHELIA_DOMAIN__ __CADDY_HTTPS_PORT__
 #
-# 装法：
-#   1) cp deploy/nginx/kanboard.conf /etc/nginx/sites-enabled/kanboard.conf
-#      （该目录被 include 在 http {} 内，下面的 map 合法；已有同名 map 时删掉这一段）
-#   2) 按需改证书路径
-#   3) nginx -t && systemctl reload nginx
+# 装法：setup.sh 会自动生成自签证书、拷到 /etc/nginx/sites-enabled/kanboard.conf、
+# 处理同名 map 冲突、nginx -t 通过后 reload；失败会自动还原。
+# 需要手动装时：cp 到 sites-enabled（该目录被 include 在 http {} 内，map 合法；已有同名 map 时删掉这一段），
+# 再 nginx -t && systemctl reload nginx
 
 map $http_upgrade $connection_upgrade {
     default upgrade;

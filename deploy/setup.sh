@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 #
-# 一键部署：Caddy（网关）+ Authelia（登录）+ 白板 app，全部跑在 docker compose 里。
+# 一键部署：Caddy（网关）+ Authelia（登录）+ 白板 app 跑在 docker compose 里，
+# 并自动安装依赖、生成自签证书、配置宿主机 nginx 反代。clone 仓库后直接运行即可。
 #
-# 用法：bash deploy/setup.sh [--no-pull]   # 交互式，缺什么问什么；--no-pull 跳过 git pull
+# 用法：bash deploy/setup.sh [--no-pull]
 #
-# 免交互（同名环境变量优先于提示）：WHITEBOARD_DOMAIN AUTHELIA_DOMAIN TZ
-#   CADDY_HTTP_PORT CADDY_HTTPS_PORT AUTHELIA_USERNAME AUTHELIA_DISPLAYNAME
-#   AUTHELIA_EMAIL AUTHELIA_PASSWORD
+# 交互提问（同名环境变量可覆盖，便于非交互部署）：
+#   BASE_DOMAIN                          主域名，必填、无默认值，例如 zhiyin.monster
+#   WHITEBOARD_SUB / AUTHELIA_SUB        白板 / 登录门户子域，默认 kanboard / auth
+#   COOKIE_DOMAIN                        会话 cookie 父域，默认取两个域名的公共后缀
+#   TZ                                   时区，默认 Asia/Shanghai
+#   CADDY_HTTP_PORT / CADDY_HTTPS_PORT   Caddy 宿主机端口，默认各随机取一个空闲端口
+#   AUTHELIA_USERNAME / AUTHELIA_DISPLAYNAME / AUTHELIA_EMAIL / AUTHELIA_PASSWORD
+#   SKIP_NGINX=1                         不配置宿主机 nginx（此时 Caddy 可直接用 80/443）
+#   NGINX_SITE_DIR / CERT_FILE / KEY_FILE   非标准布局时覆盖默认路径
 #
-# 幂等：已生成的密钥和账号不会覆盖，可反复执行。
+# 幂等：已有的 .env、密钥、账号、证书都不会被覆盖，可反复执行。
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,17 +25,34 @@ readonly COMPOSE_FILE="${DEPLOY_DIR}/docker-compose.yml"
 readonly ENV_FILE="${DEPLOY_DIR}/.env"
 readonly SECRETS_DIR="${DEPLOY_DIR}/secrets"
 readonly USERS_FILE="${DEPLOY_DIR}/authelia/users.yml"
+readonly NGINX_CONF="${DEPLOY_DIR}/nginx/kanboard.conf"
 readonly AUTHELIA_IMAGE="authelia/authelia:4.39.28"
 readonly SECRET_NAMES=(jwt_secret session_secret storage_encryption_key)
 readonly SECRET_LENGTH=64
 readonly DOMAIN_PATTERN='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+readonly SUBDOMAIN_PATTERN='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
 readonly EXPECTED_CONTAINERS=3
+readonly PORT_MIN=20000
+readonly PORT_MAX=60000
+readonly CERT_FILE="${CERT_FILE:-/etc/ssl/certs/kanboard.crt}"
+readonly KEY_FILE="${KEY_FILE:-/etc/ssl/private/kanboard.key}"
+readonly NGINX_SITE_DIR="${NGINX_SITE_DIR:-}"
+
+# root 直接执行；非 root 用 sudo。测试时可显式传 SUDO= 关闭提权。
+if [[ -z "${SUDO+x}" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    SUDO=""
+  else
+    command -v sudo >/dev/null 2>&1 || { echo "需要 root 或 sudo 权限" >&2; exit 1; }
+    SUDO="sudo"
+  fi
+fi
 
 no_pull=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) no_pull=1 ;;
-    -h | --help) sed -n '2,11p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h | --help) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "未知参数：${arg}（--help 查看用法）" >&2; exit 1 ;;
   esac
 done
@@ -38,17 +62,22 @@ info() { printf '    %s\n' "$*"; }
 die() { printf '\n\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
 ask() {
-  local prompt="$1" default="$2" override="${3:-}" optional="${4:-0}" answer=""
+  # 有默认值的问题：非交互时直接用默认值；没有默认值的（如主域名）必须由环境变量提供
+  local prompt="$1" default="$2" override="${3:-}" answer="" hint=""
   if [[ -n "$override" ]]; then
     printf '%s' "$override"
     return
   fi
-  if [[ ! -t 0 ]]; then
-    # optional=1：非交互终端直接用默认值，不阻塞自动化
-    [[ "$optional" == "1" ]] && { printf '%s' "$default"; return; }
+  if [[ -n "$default" ]]; then
+    if [[ ! -t 0 ]]; then
+      printf '%s' "$default"
+      return
+    fi
+    hint="（默认 ${default}）"
+  elif [[ ! -t 0 ]]; then
     die "非交互终端：请用环境变量提供「${prompt}」"
   fi
-  read -r -p "    ${prompt}（默认 ${default}）: " answer
+  read -r -p "    ${prompt}${hint}: " answer
   printf '%s' "${answer:-$default}"
 }
 
@@ -71,27 +100,86 @@ ask_password() {
   printf '%s' "$first"
 }
 
-check_prereqs() {
-  log "检查环境"
-  command -v docker >/dev/null 2>&1 || die "未找到 docker"
-  docker compose version >/dev/null 2>&1 || die "未找到 docker compose v2（docker compose version）"
-  [[ -f "$COMPOSE_FILE" ]] || die "找不到 ${COMPOSE_FILE}，请在仓库目录内执行"
-  info "docker 与 compose 就绪"
+apt_install() {
+  $SUDO apt-get update -qq
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
 }
 
-check_ports() {
-  log "检查 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 端口"
-  # 重跑场景：本项目的 caddy 已经占着端口，不算冲突
-  [[ -z "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]] \
-    || { info "检测到本项目 caddy 已在运行，跳过端口检查"; return; }
-  command -v ss >/dev/null 2>&1 || { info "未找到 ss，跳过端口检查"; return; }
-  local busy
-  busy="$(ss -ltnp 2>/dev/null | grep -E ":(${CADDY_HTTP_PORT}|${CADDY_HTTPS_PORT})[[:space:]]" || true)"
-  if [[ -n "$busy" ]]; then
-    while IFS= read -r line; do info "$line"; done <<<"$busy"
-    die "请先释放 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT}，再重新执行本脚本"
+start_service() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  $SUDO systemctl enable --now "$1" >/dev/null 2>&1 || true
+}
+
+ensure_dependencies() {
+  log "检查依赖"
+  command -v apt-get >/dev/null 2>&1 \
+    || die "仅支持 Debian / Ubuntu（未找到 apt-get）；其它系统请手动装好 docker、nginx、openssl 后重试"
+  local missing=()
+  command -v curl >/dev/null 2>&1 || missing+=(curl)
+  command -v openssl >/dev/null 2>&1 || missing+=(openssl)
+  command -v ss >/dev/null 2>&1 || missing+=(iproute2)
+  if [[ "${SKIP_NGINX:-0}" != "1" ]]; then
+    command -v nginx >/dev/null 2>&1 || missing+=(nginx)
   fi
-  info "${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 空闲"
+  if (( ${#missing[@]} > 0 )); then
+    info "安装缺失依赖：${missing[*]}"
+    apt_install "${missing[@]}"
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    info "安装 Docker（官方 get.docker.com 脚本）"
+    curl -fsSL https://get.docker.com | $SUDO sh
+  fi
+  if ! docker compose version >/dev/null 2>&1; then
+    info "安装 docker compose 插件"
+    apt_install docker-compose-plugin
+  fi
+  start_service docker
+  command -v ss >/dev/null 2>&1 \
+    || die "未找到 ss（iproute2），无法扫描端口；请手动指定 CADDY_HTTP_PORT / CADDY_HTTPS_PORT"
+  docker compose version >/dev/null 2>&1 || die "docker compose v2 不可用，请检查 Docker 安装"
+  if [[ "${SKIP_NGINX:-0}" != "1" ]]; then
+    command -v nginx >/dev/null 2>&1 || die "nginx 安装失败"
+    start_service nginx
+  fi
+  info "依赖就绪"
+}
+
+port_in_use() {
+  ss -ltn 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ":${1}\$"
+}
+
+random_free_port() {
+  local exclude="${1:-}" port i
+  for i in $(seq 60); do
+    port=$(( RANDOM % (PORT_MAX - PORT_MIN + 1) + PORT_MIN ))
+    if [[ "$port" == "$exclude" ]]; then
+      continue
+    fi
+    if ! port_in_use "$port"; then
+      printf '%s' "$port"
+      return
+    fi
+  done
+  die "连续 60 次都没找到空闲端口，请手动指定 CADDY_HTTP_PORT / CADDY_HTTPS_PORT"
+}
+
+common_suffix() {
+  local left="$1" right="$2" out="" i li ri
+  local -a la lb
+  IFS='.' read -r -a la <<<"$left"
+  IFS='.' read -r -a lb <<<"$right"
+  for (( i = 1; i <= ${#la[@]} && i <= ${#lb[@]}; i++ )); do
+    li=$(( ${#la[@]} - i ))
+    ri=$(( ${#lb[@]} - i ))
+    if [[ "${la[li]}" == "${lb[ri]}" ]]; then
+      out="${la[li]}.${out}"
+    else
+      break
+    fi
+  done
+  out="${out%.}"
+  [[ -n "$out" ]] || die "无法推导 cookie 父域（${left} 与 ${right} 没有公共后缀），请设置 COOKIE_DOMAIN"
+  printf '%s' "$out"
 }
 
 pull_code() {
@@ -107,42 +195,98 @@ pull_code() {
 write_env() {
   log "配置域名与端口"
   # 优先级：外部环境变量 > 已有 .env > 交互输入 / 默认值
-  local env_whiteboard="${WHITEBOARD_DOMAIN:-}" env_authelia="${AUTHELIA_DOMAIN:-}" env_tz="${TZ:-}"
-  local env_http="${CADDY_HTTP_PORT:-}" env_https="${CADDY_HTTPS_PORT:-}" env_cookie="${COOKIE_DOMAIN:-}"
+  local env_base="${BASE_DOMAIN:-}" env_wsub="${WHITEBOARD_SUB:-}" env_asub="${AUTHELIA_SUB:-}"
+  local env_tz="${TZ:-}" env_http="${CADDY_HTTP_PORT:-}" env_https="${CADDY_HTTPS_PORT:-}"
+  local env_cookie="${COOKIE_DOMAIN:-}"
   if [[ -f "$ENV_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$ENV_FILE"
   fi
-  local whiteboard authelia tz http_port https_port cookie_domain port
-  whiteboard="$(ask '白板域名' 'kanb.example.com' "${env_whiteboard:-${WHITEBOARD_DOMAIN:-}}")"
-  authelia="$(ask '登录门户域名' "auth.${whiteboard}" "${env_authelia:-${AUTHELIA_DOMAIN:-}}")"
-  tz="$(ask '时区' 'Asia/Shanghai' "${env_tz:-${TZ:-}}" 1)"
-  http_port="$(ask 'Caddy 宿主机 HTTP 端口' '80' "${env_http:-${CADDY_HTTP_PORT:-}}")"
-  https_port="$(ask 'Caddy 宿主机 HTTPS 端口' '443' "${env_https:-${CADDY_HTTPS_PORT:-}}")"
-  cookie_domain="$(ask '会话 cookie 父域（须同时覆盖两个域名）' "${authelia#*.}" "${env_cookie:-${COOKIE_DOMAIN:-}}" 1)"
-  [[ "$whiteboard" =~ $DOMAIN_PATTERN ]] || die "白板域名不合法：${whiteboard}"
-  [[ "$authelia" =~ $DOMAIN_PATTERN ]] || die "登录门户域名不合法：${authelia}"
+  local base wsub asub whiteboard authelia cookie_domain tz http_port https_port port
+
+  if [[ -n "${WHITEBOARD_DOMAIN:-}" && -n "${AUTHELIA_DOMAIN:-}" ]]; then
+    # 已有完整域名：沿用，重跑不换域名（否则 nginx、证书、防火墙都要跟着改）
+    whiteboard="$WHITEBOARD_DOMAIN"
+    authelia="$AUTHELIA_DOMAIN"
+    base="${BASE_DOMAIN:-$(common_suffix "$whiteboard" "$authelia")}"
+    wsub="${WHITEBOARD_SUB:-${whiteboard%%.*}}"
+    asub="${AUTHELIA_SUB:-${authelia%%.*}}"
+    info "沿用已有域名：${whiteboard} / ${authelia}"
+  else
+    base="$(ask '主域名（必填，例如 example.com）' '' "$env_base")"
+    [[ -n "$base" ]] || die "主域名不能为空（非交互时请设置 BASE_DOMAIN）"
+    wsub="$(ask '白板子域' 'kanboard' "$env_wsub")"
+    asub="$(ask '登录门户子域' 'auth' "$env_asub")"
+    whiteboard="${wsub}.${base}"
+    authelia="${asub}.${base}"
+  fi
+  [[ "$base" =~ $DOMAIN_PATTERN ]] || die "主域名不合法：${base}"
+  [[ "$wsub" =~ $SUBDOMAIN_PATTERN ]] || die "白板子域不合法：${wsub}"
+  [[ "$asub" =~ $SUBDOMAIN_PATTERN ]] || die "登录门户子域不合法：${asub}"
   [[ "$whiteboard" != "$authelia" ]] || die "白板域名与登录门户域名不能相同"
+
+  cookie_domain="$(ask '会话 cookie 父域（须同时覆盖两个域名）' "$(common_suffix "$whiteboard" "$authelia")" "${env_cookie:-${COOKIE_DOMAIN:-}}")"
+  [[ "$cookie_domain" == *.* ]] || die "cookie 父域 ${cookie_domain} 不合法（至少两级域名），请手动设置 COOKIE_DOMAIN"
+  [[ "$whiteboard" == *".$cookie_domain" && "$authelia" == *".$cookie_domain" ]] \
+    || die "cookie 父域 ${cookie_domain} 必须同时覆盖 ${whiteboard} 与 ${authelia}"
+
+  tz="$(ask '时区' "${TZ:-Asia/Shanghai}" "$env_tz")"
+
+  # 端口：已有配置沿用；否则扫描空闲端口，给两个随机默认值
+  http_port="${env_http:-${CADDY_HTTP_PORT:-}}"
+  https_port="${env_https:-${CADDY_HTTPS_PORT:-}}"
+  if [[ -z "$http_port" || -z "$https_port" ]]; then
+    local suggest_http suggest_https
+    suggest_http="$(random_free_port)"
+    suggest_https="$(random_free_port "$suggest_http")"
+    info "已扫描空闲端口：HTTP ${suggest_http} / HTTPS ${suggest_https}（回车即采用）"
+    [[ -n "$http_port" ]] || http_port="$(ask 'Caddy 宿主机 HTTP 端口' "$suggest_http")"
+    [[ -n "$https_port" ]] || https_port="$(ask 'Caddy 宿主机 HTTPS 端口' "$suggest_https")"
+  fi
   for port in "$http_port" "$https_port"; do
     [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "端口不合法：${port}"
   done
   [[ "$http_port" != "$https_port" ]] || die "HTTP 与 HTTPS 端口不能相同"
-  [[ "$whiteboard" == *".$cookie_domain" && "$authelia" == *".$cookie_domain" ]] || die "cookie 父域 ${cookie_domain} 必须同时覆盖 ${whiteboard} 与 ${authelia}"
+  if [[ "${SKIP_NGINX:-0}" != "1" ]]; then
+    [[ "$http_port" != 80 && "$http_port" != 443 && "$https_port" != 80 && "$https_port" != 443 ]] \
+      || die "宿主机 nginx 要占用 80/443，Caddy 请另选端口（或设 SKIP_NGINX=1 让 Caddy 直接对外）"
+  fi
+
   umask 077
   cat > "$ENV_FILE" <<EOF
+BASE_DOMAIN=${base}
+WHITEBOARD_SUB=${wsub}
+AUTHELIA_SUB=${asub}
 WHITEBOARD_DOMAIN=${whiteboard}
 AUTHELIA_DOMAIN=${authelia}
+COOKIE_DOMAIN=${cookie_domain}
 TZ=${tz}
 CADDY_HTTP_PORT=${http_port}
 CADDY_HTTPS_PORT=${https_port}
-COOKIE_DOMAIN=${cookie_domain}
 EOF
   info "已写入 ${ENV_FILE}"
+  BASE_DOMAIN="$base"
+  WHITEBOARD_SUB="$wsub"
+  AUTHELIA_SUB="$asub"
   WHITEBOARD_DOMAIN="$whiteboard"
   AUTHELIA_DOMAIN="$authelia"
+  COOKIE_DOMAIN="$cookie_domain"
+  TZ="$tz"
   CADDY_HTTP_PORT="$http_port"
   CADDY_HTTPS_PORT="$https_port"
-  COOKIE_DOMAIN="$cookie_domain"
+}
+
+check_ports() {
+  log "检查 ${CADDY_HTTP_PORT} / ${CADDY_HTTPS_PORT} 端口"
+  [[ -z "$(docker compose -f "$COMPOSE_FILE" ps -q caddy 2>/dev/null || true)" ]] \
+    || { info "检测到本项目 caddy 已在运行，跳过端口检查"; return; }
+  local port
+  for port in "$CADDY_HTTP_PORT" "$CADDY_HTTPS_PORT"; do
+    if port_in_use "$port"; then
+      die "端口 ${port} 已被占用，请换一个（或先释放它）后重跑"
+    fi
+  done
+  info "端口空闲"
 }
 
 ensure_secrets() {
@@ -198,7 +342,7 @@ ensure_account() {
   local username displayname email password hash
   username="$(ask '登录用户名（字母数字）' 'admin' "${AUTHELIA_USERNAME:-}")"
   displayname="$(ask '显示名' "$username" "${AUTHELIA_DISPLAYNAME:-}")"
-  email="$(ask '邮箱' "${username}@${WHITEBOARD_DOMAIN}" "${AUTHELIA_EMAIL:-}")"
+  email="$(ask '邮箱' "${username}@${BASE_DOMAIN}" "${AUTHELIA_EMAIL:-}")"
   password="$(ask_password "${AUTHELIA_PASSWORD:-}")"
   [[ "$username" =~ ^[a-z0-9._-]{2,32}$ ]] || die "用户名只能用小写字母、数字、点、下划线、连字符"
   [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
@@ -226,17 +370,17 @@ render_configs() {
       "${authelia_dir}/configuration.yml.example" > "${authelia_dir}/configuration.yml"
   [[ -s "${authelia_dir}/configuration.yml" ]] && ! grep -q '__' "${authelia_dir}/configuration.yml" \
     || die "渲染出的 configuration.yml 为空或仍有占位符，请检查 ${authelia_dir}"
-  if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
+  if [[ "${SKIP_NGINX:-0}" != "1" ]]; then
     sed -e "s/__WHITEBOARD_DOMAIN__/${WHITEBOARD_DOMAIN}/g" \
         -e "s/__AUTHELIA_DOMAIN__/${AUTHELIA_DOMAIN}/g" \
         -e "s/__CADDY_HTTPS_PORT__/${CADDY_HTTPS_PORT}/g" \
-        "${nginx_dir}/kanboard.conf.example" > "${nginx_dir}/kanboard.conf"
-    info "已生成 nginx/kanboard.conf：拷到 /etc/nginx/sites-enabled/ 后 nginx -t && systemctl reload nginx"
+        "${nginx_dir}/kanboard.conf.example" > "$NGINX_CONF"
+    [[ -s "$NGINX_CONF" ]] || die "渲染 nginx 配置失败"
   fi
 }
 
 start_stack() {
-  log "启动容器"
+  log "构建并启动容器"
   docker compose -f "$COMPOSE_FILE" up -d --build
 }
 
@@ -269,20 +413,98 @@ wait_for_services() {
   die "等待 30 秒后服务仍未全部就绪，请按上方日志排查"
 }
 
+ensure_certificate() {
+  if [[ -s "$CERT_FILE" && -s "$KEY_FILE" ]]; then
+    info "证书已存在，跳过生成：${CERT_FILE}"
+    return
+  fi
+  command -v openssl >/dev/null 2>&1 || die "未找到 openssl，无法生成自签证书"
+  $SUDO mkdir -p "$(dirname "$CERT_FILE")" "$(dirname "$KEY_FILE")"
+  info "生成自签证书（含两个域名的 SAN；Cloudflare Full 模式不校验源站证书）"
+  $SUDO openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    -keyout "$KEY_FILE" -out "$CERT_FILE" \
+    -subj "/CN=${WHITEBOARD_DOMAIN}" \
+    -addext "subjectAltName=DNS:${WHITEBOARD_DOMAIN},DNS:${AUTHELIA_DOMAIN}" >/dev/null 2>&1 \
+    || die "生成自签证书失败（openssl 需要 1.1.1 以上才支持 -addext）"
+  $SUDO chmod 600 "$KEY_FILE"
+  info "已生成 ${CERT_FILE}（Full (strict) 需要换成 Cloudflare Origin CA 证书）"
+}
+
+setup_nginx() {
+  if [[ "${SKIP_NGINX:-0}" == "1" ]]; then
+    info "SKIP_NGINX=1：跳过宿主机 nginx，Caddy 直接对外（${CADDY_HTTP_PORT}/${CADDY_HTTPS_PORT}）"
+    return
+  fi
+  log "配置宿主机 nginx 反代"
+  local site_dir="$NGINX_SITE_DIR" target backup="" test_out dup
+  if [[ -z "$site_dir" ]]; then
+    if [[ -d /etc/nginx/sites-enabled ]]; then
+      site_dir="/etc/nginx/sites-enabled"
+    else
+      site_dir="/etc/nginx/conf.d"
+    fi
+  fi
+  [[ -d "$site_dir" ]] || die "找不到 nginx 站点目录 ${site_dir}，请用 NGINX_SITE_DIR 指定"
+  target="${site_dir}/kanboard.conf"
+  if [[ -f "$target" ]]; then
+    backup="${target}.bak.$(date +%Y%m%d%H%M%S)"
+    $SUDO cp "$target" "$backup"
+    info "已备份现有配置：${backup}"
+  fi
+  ensure_certificate
+  $SUDO cp "$NGINX_CONF" "$target"
+  # 其它站点已定义同名 map 时去掉本配置的 map 段，否则 nginx 报 duplicate
+  dup="$($SUDO grep -rls 'map \$http_upgrade \$connection_upgrade' "$site_dir" 2>/dev/null | grep -v 'kanboard.conf' | head -1 || true)"
+  if [[ -n "$dup" ]]; then
+    info "检测到 ${dup} 已定义同名 map，去掉本配置里的 map 段"
+    $SUDO sed -i '/^map \$http_upgrade \$connection_upgrade {/,/^}/d' "$target"
+  fi
+  if ! test_out="$($SUDO nginx -t 2>&1)"; then
+    printf '%s\n' "$test_out" >&2
+    if [[ -n "$backup" ]]; then
+      $SUDO cp "$backup" "$target"
+    else
+      $SUDO rm -f "$target"
+    fi
+    die "nginx 配置校验失败，已还原 ${target}；容器仍在运行，修正后重跑本脚本"
+  fi
+  printf '%s\n' "$test_out" | grep -q 'protocol options redefined' \
+    && info "忽略 protocol options 警告（其它站点也监听 443）" || true
+  $SUDO systemctl reload nginx 2>/dev/null || $SUDO nginx -s reload || die "nginx 重载失败"
+  info "nginx 已就绪：https://${WHITEBOARD_DOMAIN} → 127.0.0.1:${CADDY_HTTPS_PORT}"
+}
+
+verify_gateway() {
+  log "验证网关"
+  local url code
+  if [[ "${SKIP_NGINX:-0}" == "1" ]]; then
+    url="https://127.0.0.1:${CADDY_HTTPS_PORT}/"
+  else
+    url="https://127.0.0.1/"
+  fi
+  code="$(curl -sk -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: ${WHITEBOARD_DOMAIN}" "$url" || true)"
+  info "GET ${url}（Host: ${WHITEBOARD_DOMAIN}）→ ${code:-无响应}"
+  case "$code" in
+    30*) info "网关正常：未登录会跳转到登录门户" ;;
+    *) info "未拿到跳转，请确认 nginx 已重载、域名已解析到本机" ;;
+  esac
+}
+
 print_summary() {
   log "部署完成"
   cat <<EOF
-    白板：https://${WHITEBOARD_DOMAIN}    登录门户：https://${AUTHELIA_DOMAIN}
-    Cloudflare：两个域名 A 记录指向本机并开启代理；SSL/TLS 加密模式 = Full
+    白板：https://${WHITEBOARD_DOMAIN}
+    登录门户：https://${AUTHELIA_DOMAIN}
+    证书：自签 ${CERT_FILE}（Cloudflare SSL/TLS 需为 Full；Full (strict) 要换 Cloudflare Origin CA）
+    Cloudflare：两个域名 A 记录指向本机并开启代理
     常用命令：docker compose -f deploy/docker-compose.yml logs -f
-              docker compose -f deploy/docker-compose.yml restart authelia   # 改 users.yml 后
+              改 users.yml 后：docker compose -f deploy/docker-compose.yml restart authelia
     数据在命名卷 kanboard_app-data，宿主机 server/data 不会自动迁移
 EOF
-  [[ "$CADDY_HTTPS_PORT" == "443" ]] || info "前置网关需把 443 转发到 https://127.0.0.1:${CADDY_HTTPS_PORT}，并原样透传 Host"
 }
 
 main() {
-  check_prereqs
+  ensure_dependencies
   pull_code
   write_env
   check_ports
@@ -291,6 +513,8 @@ main() {
   render_configs
   start_stack
   wait_for_services
+  setup_nginx
+  verify_gateway
   print_summary
 }
 
