@@ -222,7 +222,8 @@ render_configs() {
       -e "s/__AUTHELIA_DOMAIN__/${AUTHELIA_DOMAIN}/g" \
       -e "s/__COOKIE_DOMAIN__/${COOKIE_DOMAIN}/g" \
       "${authelia_dir}/configuration.yml.example" > "${authelia_dir}/configuration.yml"
-  info "已生成 authelia/configuration.yml"
+  [[ -s "${authelia_dir}/configuration.yml" ]] && ! grep -q '__' "${authelia_dir}/configuration.yml" \
+    || die "渲染出的 configuration.yml 为空或仍有占位符，请检查 ${authelia_dir}"
   if [[ "$CADDY_HTTPS_PORT" != "443" ]]; then
     sed -e "s/__WHITEBOARD_DOMAIN__/${WHITEBOARD_DOMAIN}/g" \
         -e "s/__AUTHELIA_DOMAIN__/${AUTHELIA_DOMAIN}/g" \
@@ -252,6 +253,7 @@ wait_for_services() {
     if [[ -n "$bad" ]]; then
       info "异常容器：$(tr '\n' ' ' <<<"$bad")"
       docker compose -f "$COMPOSE_FILE" logs --tail=40 || true
+      ls -l "${DEPLOY_DIR}/authelia" >&2 || true
       die "启动失败，请按上方日志排查后重新执行本脚本"
     fi
     if (( total >= EXPECTED_CONTAINERS && running >= EXPECTED_CONTAINERS )); then
