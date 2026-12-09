@@ -1,0 +1,25 @@
+{
+  "name": "@kanboard/client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/copy-fonts.mjs dev && vite",
+    "build": "node scripts/copy-fonts.mjs prod && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "^0.18.1",
+    "@kanboard/shared": "workspace:*",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

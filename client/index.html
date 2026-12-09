@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>共享白板</title>
+    <script>
+      // 必须在 Excalidraw 模块求值之前设置：字体按 `${EXCALIDRAW_ASSET_PATH}fonts/...` 请求
+      window.EXCALIDRAW_ASSET_PATH = '/';
+    </script>
+    <style>
+      html,
+      body,
+      #root,
+      .whiteboard {
+        height: 100%;
+        margin: 0;
+      }
+      .whiteboard {
+        position: relative;
+      }
+      .app-overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 2000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 2rem;
+        background: rgba(255, 255, 255, 0.85);
+        font-family: system-ui, sans-serif;
+      }
+      /* 顶栏：与 Excalidraw 官方按钮等高；颜色走主题变量，深色模式自动跟随 */
+      .top-right-bar {
+        display: flex;
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        align-items: center;
+        gap: 0.5rem;
+        pointer-events: all;
+      }
+      .top-right-bar__notice {
+        padding: 0.25rem 0.625rem;
+        border: 1px solid rgba(214, 85, 80, 0.35);
+        border-radius: 999px;
+        background: rgba(214, 85, 80, 0.1);
+        color: #d65550;
+        font-family: var(--ui-font, system-ui, sans-serif);
+        font-size: 0.75rem;
+        white-space: nowrap;
+      }
+      .top-right-bar__group {
+        display: flex;
+        align-items: center;
+        gap: 0.125rem;
+        padding: 0.1875rem;
+        border: 1px solid var(--default-border-color, rgba(0, 0, 0, 0.12));
+        border-radius: 0.75rem;
+        background: var(--island-bg-color, #ffffff);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+      }
+      .top-right-bar__item,
+      .top-right-bar__action {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.375rem;
+        height: calc(var(--lg-button-size, 2.25rem) - 0.5rem);
+        padding: 0 0.625rem;
+        border: 0;
+        border-radius: 0.5rem;
+        background: transparent;
+        color: var(--text-primary-color, #1b1b1f);
+        font-family: var(--ui-font, system-ui, sans-serif);
+        font-size: 0.8125rem;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .top-right-bar__item:hover,
+      .top-right-bar__action:hover {
+        background: rgba(120, 120, 140, 0.14);
+      }
+      .top-right-bar__item:disabled,
+      .top-right-bar__action:disabled {
+        background: transparent;
+        opacity: 0.5;
+        cursor: default;
+      }
+      .top-right-bar__icon {
+        flex-shrink: 0;
+        width: 1rem;
+        height: 1rem;
+      }
+      .top-right-bar__avatar {
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: center;
+        width: 1.375rem;
+        height: 1.375rem;
+        border-radius: 50%;
+        background: var(--color-primary, #6965db);
+        color: var(--color-surface-lowest, #ffffff);
+        font-size: 0.6875rem;
+      }
+      .top-right-bar__name {
+        max-width: 7rem;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .top-right-bar__item--static,
+      .top-right-bar__item--static:hover {
+        background: transparent;
+        cursor: default;
+      }
+      .top-right-bar__divider {
+        width: 1px;
+        height: 1.25rem;
+        background: var(--default-border-color, rgba(0, 0, 0, 0.12));
+      }
+      .top-right-bar__switch {
+        display: inline-flex;
+        align-items: center;
+        width: 1.5rem;
+        height: 0.75rem;
+        padding: 0.125rem;
+        border-radius: 999px;
+        background: var(--color-gray-30, #d6d6d6);
+      }
+      .top-right-bar__switch--on {
+        background: var(--color-primary, #6965db);
+      }
+      .top-right-bar__thumb {
+        width: 0.75rem;
+        height: 0.75rem;
+        border-radius: 50%;
+        background: #ffffff;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      }
+      .top-right-bar__switch--on .top-right-bar__thumb {
+        transform: translateX(0.75rem);
+      }
+      .top-right-bar__action {
+        box-sizing: border-box;
+        justify-content: center;
+        width: var(--lg-button-size, 2.25rem);
+        height: var(--lg-button-size, 2.25rem);
+        padding: 0;
+        border: 1px solid var(--default-border-color, rgba(0, 0, 0, 0.12));
+        border-radius: 0.75rem;
+        background: var(--island-bg-color, #ffffff);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+      }
+      .top-right-bar__action--active,
+      .top-right-bar__action--active:hover {
+        border-color: var(--color-primary, #6965db);
+        background: var(--color-primary, #6965db);
+        color: var(--color-surface-lowest, #ffffff);
+      }
+      @media (max-width: 720px) { .top-right-bar__name { max-width: 4.5rem; } }
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(0, 0, 0, 0.35);
+      }
+      .modal-panel {
+        width: min(34rem, calc(100vw - 2rem));
+        max-height: calc(100vh - 4rem);
+        overflow: auto;
+        padding: 1.25rem;
+        border-radius: 0.75rem;
+        background: #ffffff;
+        color: #1b1b1f;
+        box-shadow: 0 20px 40px rgba(0, 0, 0, 0.2);
+        font-family: system-ui, sans-serif;
+      }
+      .modal-panel--narrow { width: min(20rem, calc(100vw - 2rem)); }
+      .modal-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 1rem;
+      }
+      .modal-title {
+        margin: 0;
+        font-size: 1.125rem;
+      }
+      .modal-create {
+        display: flex;
+        gap: 0.5rem;
+        margin-bottom: 1rem;
+      }
+      .modal-input {
+        flex: 1;
+        min-width: 0;
+        height: 2.25rem;
+        padding: 0 0.5rem;
+        border: 1px solid #d6d6d6;
+        border-radius: 0.5rem;
+        font: inherit;
+      }
+      .modal-button {
+        height: 2.25rem;
+        padding: 0 0.75rem;
+        border: 1px solid #d6d6d6;
+        border-radius: 0.5rem;
+        background: #ffffff;
+        color: inherit;
+        font: inherit;
+        font-size: 0.875rem;
+        cursor: pointer;
+      }
+      .modal-button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .modal-button--primary {
+        border-color: #6965db;
+        background: #6965db;
+        color: #ffffff;
+      }
+      .modal-button--danger {
+        border-color: #d65550;
+        background: #d65550;
+        color: #ffffff;
+      }
+      .modal-error {
+        margin: 0 0 0.75rem;
+        padding: 0.5rem 0.75rem;
+        border-radius: 0.5rem;
+        background: #fff0f0;
+        color: #700000;
+        font-size: 0.875rem;
+      }
+      .modal-hint {
+        margin: 0;
+        color: #5c5c5c;
+        font-size: 0.875rem;
+      }
+      .modal-list {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .modal-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.5rem 0;
+        border-top: 1px solid #ebebeb;
+      }
+      .modal-row__main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.125rem;
+      }
+      .modal-row__name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.9375rem;
+      }
+      .modal-row__meta {
+        display: flex;
+        gap: 0.5rem;
+        color: #5c5c5c;
+        font-size: 0.75rem;
+      }
+      .modal-row__current {
+        color: #0b6513;
+      }
+      .modal-row__actions {
+        display: flex;
+        gap: 0.375rem;
+      }
+      .modal-row__confirm {
+        flex: 1;
+        min-width: 0;
+        color: #700000;
+        font-size: 0.875rem;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

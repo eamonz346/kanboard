@@ -1,0 +1,61 @@
+name: kanboard
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: '3001'
+      # 不要设置 AUTH_DEV_USER：留空即强制要求网关身份（开发旁路仅用于本地 pnpm dev）
+    volumes:
+      - app-data:/app/server/data
+    networks:
+      - internal
+    # 故意不发布端口：只有网关能访问 3001。
+    # 一旦把 3001 暴露给内网，任何设备都能自带 Remote-User 头冒充任意用户。
+
+  authelia:
+    image: authelia/authelia:4.39.28
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 三个敏感值走文件注入（官方推荐），文件由 authelia crypto rand 生成
+      AUTHELIA_JWT_SECRET_FILE: /secrets/jwt_secret.txt
+      AUTHELIA_SESSION_SECRET_FILE: /secrets/session_secret.txt
+      AUTHELIA_STORAGE_ENCRYPTION_KEY_FILE: /secrets/storage_encryption_key.txt
+    volumes:
+      - ./authelia:/config
+      - ./secrets:/secrets:ro
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      WHITEBOARD_DOMAIN: ${WHITEBOARD_DOMAIN}
+      AUTHELIA_DOMAIN: ${AUTHELIA_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - internal
+    depends_on:
+      - app
+      - authelia
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  app-data:
+  caddy-data:
+  caddy-config:

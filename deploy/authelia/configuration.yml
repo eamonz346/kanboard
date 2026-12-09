@@ -1,0 +1,62 @@
+# Authelia 4.39.x 配置。
+#
+# 改域名时要同步改这 3 处：
+#   1) access_control.rules[0].domain
+#   2) session.cookies[0].domain（白板与登录门户的公共父域）
+#   3) session.cookies[0].authelia_url / default_redirection_url
+# 并与 deploy/.env 的 WHITEBOARD_DOMAIN、AUTHELIA_DOMAIN 保持一致。
+
+server:
+  address: 'tcp://0.0.0.0:9091'
+  # 不配置 headers.trusted_proxies：官方建议靠网络隔离保证安全，
+  # 这里 app 与 authelia 只在 compose 内部网络，只有 caddy 能访问。
+  endpoints:
+    authz:
+      forward-auth:
+        implementation: 'ForwardAuth'
+
+log:
+  level: 'info'
+
+authentication_backend:
+  file:
+    path: '/config/users.yml'
+    watch: false
+    password:
+      algorithm: 'argon2'
+      argon2:
+        variant: 'argon2id'
+        iterations: 3
+        memory: 65536
+        parallelism: 4
+        key_length: 32
+        salt_length: 16
+
+access_control:
+  default_policy: 'deny'
+  rules:
+    # 登录一次即可访问；需要更强保护时改成 two_factor（需先配置二次验证方式）
+    - domain: 'whiteboard.example.com'
+      policy: 'one_factor'
+
+session:
+  name: 'authelia_session'
+  inactivity: '8h'
+  expiration: '24h'
+  cookies:
+    - domain: 'example.com'
+      authelia_url: 'https://auth.example.com'
+      default_redirection_url: 'https://whiteboard.example.com'
+
+storage:
+  local:
+    path: '/config/db.sqlite3'
+
+notifier:
+  filesystem:
+    filename: '/config/notification.txt'
+
+regulation:
+  max_retries: 4
+  find_time: '2m'
+  ban_time: '5m'

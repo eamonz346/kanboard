@@ -1,0 +1,13 @@
+# 复制为 deploy/authelia/users.yml 后填入真实账号（users.yml 已 gitignore）。
+#
+# 密码必须是 argon2id 哈希，用下面命令交互式生成（不要把明文密码写进命令行）：
+#   docker run --rm -it authelia/authelia:4.39.28 authelia crypto hash generate argon2
+#
+# 格式：
+# users:
+#   zhangsan:
+#     displayname: '张三'
+#     password: '$argon2id$v=19$m=65536,t=3,p=4$...'
+#     email: 'zhangsan@example.com'
+#     groups: []
+users: {}

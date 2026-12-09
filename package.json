@@ -1,0 +1,17 @@
+{
+  "name": "kanboard",
+  "version": "0.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @kanboard/shared build && concurrently -n server,client -c cyan,magenta \"pnpm --filter @kanboard/server dev\" \"pnpm --filter @kanboard/client dev\"",
+    "build": "pnpm --filter @kanboard/shared build && pnpm --filter @kanboard/server build && pnpm --filter @kanboard/client build",
+    "start": "pnpm --filter @kanboard/server start",
+    "typecheck": "pnpm --filter @kanboard/shared build && pnpm -r exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  }
+}

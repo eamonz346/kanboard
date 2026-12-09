@@ -1,0 +1,13 @@
+packages:
+  - shared
+  - client
+  - server
+
+# 原生模块需要执行安装脚本（拉取预编译二进制），其余依赖默认禁止
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true
+
+# vite 8.4.2 发布未满 pnpm 默认的最小发布时长，显式放行
+minimumReleaseAgeExclude:
+  - vite@8.4.2

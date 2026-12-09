@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+server/data/
+deploy/secrets/
+deploy/authelia/users.yml
+deploy/authelia/notification.txt
+deploy/authelia/db.sqlite3*
+client/public/fonts/
+*.log
+.DS_Store

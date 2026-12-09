@@ -1,0 +1,28 @@
+# 域名来自 deploy/.env（WHITEBOARD_DOMAIN / AUTHELIA_DOMAIN）。
+#
+# Authelia 强制要求被保护的目标 URL 是 https / wss，纯 HTTP 会被直接拒绝，
+# 所以内网没有公网证书时用 Caddy 内部 CA 出 HTTPS（tls internal），
+# 再把 Caddy 根证书装到各终端；若域名有公网 DNS 且 80/443 可达，
+# 删掉两处 tls internal 即可自动签 Let's Encrypt 证书。
+
+# 白板：先问 Authelia，通过后把身份头注入请求再反代到应用
+{$WHITEBOARD_DOMAIN} {
+	tls internal
+
+	forward_auth authelia:9091 {
+		uri /api/authz/forward-auth
+		# 四个头都要 copy：Authelia 成功时都会返回它们，
+		# 复制动作会覆盖客户端伪造的同名头。
+		copy_headers Remote-User Remote-Groups Remote-Email Remote-Name
+	}
+
+	# Socket.IO 的握手与 WebSocket 升级同样走上面的 forward_auth
+	reverse_proxy app:3001
+}
+
+# Authelia 登录门户
+{$AUTHELIA_DOMAIN} {
+	tls internal
+
+	reverse_proxy authelia:9091
+}
