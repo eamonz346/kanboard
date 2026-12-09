@@ -3,7 +3,8 @@
 # 一键部署：Caddy（网关）+ Authelia（登录）+ 白板 app 跑在 docker compose 里，
 # 并自动安装依赖、生成自签证书、配置宿主机 nginx 反代。clone 仓库后直接运行即可。
 #
-# 用法：bash deploy/setup.sh [--no-pull]
+# 用法：bash deploy/setup.sh [--no-pull]     完整部署（已有账号会跳过）
+#       bash deploy/setup.sh --add-user      只新增一个登录账号并重启 authelia
 #
 # 交互提问（同名环境变量可覆盖，便于非交互部署）：
 #   BASE_DOMAIN                          主域名，必填、无默认值，例如 zhiyin.monster
@@ -49,10 +50,13 @@ if [[ -z "${SUDO+x}" ]]; then
 fi
 
 no_pull=0
+add_user_mode=0
+account_written=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) no_pull=1 ;;
-    -h | --help) sed -n '2,18p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --add-user) add_user_mode=1 ;;
+    -h | --help) sed -n '2,21p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "未知参数：${arg}（--help 查看用法）" >&2; exit 1 ;;
   esac
 done
@@ -341,9 +345,9 @@ generate_hash() {
 
 ensure_account() {
   log "准备登录账号"
-  # 模板注释里的示例哈希不算数：只看非注释行
-  if [[ -f "$USERS_FILE" ]] && grep -v '^[[:space:]]*#' "$USERS_FILE" | grep -q '\$argon2'; then
-    info "${USERS_FILE} 已有账号，跳过（新增账号请直接改这个文件后重启 authelia）"
+  # 模板注释里的示例哈希不算数：只看非注释行（用 awk 单进程判断，避免 grep -q 提前关闭管道触发 pipefail）
+  if [[ -f "$USERS_FILE" ]] && awk '!/^[[:space:]]*#/ && /\$argon2/ { found = 1 } END { exit !found }' "$USERS_FILE"; then
+    info "${USERS_FILE} 已有账号，跳过（新增账号请用 bash deploy/setup.sh --add-user）"
     return
   fi
   local username displayname email password hash
@@ -361,9 +365,22 @@ ensure_account() {
   fi
   (( ${#password} >= 8 )) || die "密码至少 8 位"
   hash="$(generate_hash "$password")"
+  write_user_entry "$username" "$displayname" "$email" "$hash" 1
+  account_written=1
+  info "已写入 ${USERS_FILE}（用户名 ${username}${email:+，邮箱 ${email}}）"
+}
+
+# 把一个账号块写进 users.yml；第 5 个参数为 1 时重建整个文件（首次部署），否则追加到末尾
+write_user_entry() {
+  local username="$1" displayname="$2" email="$3" hash="$4" recreate="${5:-0}"
   umask 077
+  # 文件不存在时必须先写 users: 头；模板默认的 users: {} 直接追加同样会变成非法 YAML
+  if [[ "$recreate" == "1" || ! -f "$USERS_FILE" ]]; then
+    printf 'users:\n' > "$USERS_FILE"
+  elif grep -qE '^users:[[:space:]]*\{[[:space:]]*\}[[:space:]]*$' "$USERS_FILE"; then
+    sed -i 's/^users:[[:space:]]*{[[:space:]]*}[[:space:]]*$/users:/' "$USERS_FILE"
+  fi
   {
-    printf 'users:\n'
     printf '  %s:\n' "$username"
     printf "    displayname: '%s'\n" "$displayname"
     printf "    password: '%s'\n" "$hash"
@@ -371,8 +388,48 @@ ensure_account() {
       printf "    email: '%s'\n" "$email"
     fi
     printf '    groups: []\n'
-  } > "$USERS_FILE"
-  info "已写入 ${USERS_FILE}（用户名 ${username}${email:+，邮箱 ${email}}）"
+  } >> "$USERS_FILE"
+}
+
+# authentication_backend.file.watch 为 false：users.yml 只在容器启动时加载，
+# 而 docker compose up 对配置未变的容器不会重启，所以改完账号必须显式重启一次
+restart_authelia() {
+  if [[ -z "$(docker compose -f "$COMPOSE_FILE" ps -q authelia 2>/dev/null || true)" ]]; then
+    info "authelia 未在运行，跳过重启（下次启动会读取新的 users.yml）"
+    return
+  fi
+  docker compose -f "$COMPOSE_FILE" restart authelia >/dev/null
+  info "已重启 authelia，账号变更立即生效"
+}
+
+# 只做账号相关的事：不装依赖、不拉代码、不动域名端口与 nginx，适合日常加人
+add_user() {
+  log "新增登录账号"
+  command -v docker >/dev/null 2>&1 || die "未找到 docker，无法生成密码哈希"
+  local username displayname email password hash
+  username="$(ask '登录用户名（字母数字）' '' "${AUTHELIA_USERNAME:-}")"
+  displayname="$(ask '显示名' "$username" "${AUTHELIA_DISPLAYNAME:-}")"
+  email="$(ask '邮箱（可留空跳过）' '' "${AUTHELIA_EMAIL:-}" 1)"
+  password="$(ask_password "${AUTHELIA_PASSWORD:-}")"
+  # 兜底：命令替换捕获到的密码一旦混入换行等控制符，网页上根本输不出来，绝不能写进 users.yml
+  [[ "$password" != *[[:cntrl:]]* ]] || die "密码含控制字符（多半是粘贴带入或终端换行），未写入 users.yml"
+  [[ "$username" =~ ^[a-z0-9._-]{2,32}$ ]] || die "用户名只能用小写字母、数字、点、下划线、连字符"
+  [[ "$displayname" != *"'"* && "$email" != *"'"* ]] || die "显示名和邮箱不能包含单引号"
+  if [[ -n "$email" ]]; then
+    [[ "$email" == *@* && "$email" != *[[:space:]]* ]] || die "邮箱格式不合法：${email}（留空即可跳过）"
+  fi
+  (( ${#password} >= 8 )) || die "密码至少 8 位"
+  if [[ -f "$USERS_FILE" ]]; then
+    grep -q '^users:' "$USERS_FILE" \
+      || die "${USERS_FILE} 结构异常（应以 users: 开头），请先手动修正"
+    if grep -q "^  ${username}:" "$USERS_FILE"; then
+      die "账号 ${username} 已存在；改密码请直接编辑 ${USERS_FILE} 后重启 authelia"
+    fi
+  fi
+  hash="$(generate_hash "$password")"
+  write_user_entry "$username" "$displayname" "$email" "$hash" 0
+  info "已新增账号 ${username}${email:+（邮箱 ${email}）}，写入 ${USERS_FILE}"
+  restart_authelia
 }
 
 render_configs() {
@@ -513,12 +570,17 @@ print_summary() {
     证书：自签 ${CERT_FILE}（Cloudflare SSL/TLS 需为 Full；Full (strict) 要换 Cloudflare Origin CA）
     Cloudflare：两个域名 A 记录指向本机并开启代理
     常用命令：docker compose -f deploy/docker-compose.yml logs -f
+              新增账号：bash deploy/setup.sh --add-user
               改 users.yml 后：docker compose -f deploy/docker-compose.yml restart authelia
     数据在命名卷 kanboard_app-data，宿主机 server/data 不会自动迁移
 EOF
 }
 
 main() {
+  if (( add_user_mode == 1 )); then
+    add_user
+    return
+  fi
   ensure_dependencies
   pull_code
   write_env
@@ -528,6 +590,9 @@ main() {
   render_configs
   start_stack
   wait_for_services
+  if (( account_written == 1 )); then
+    restart_authelia
+  fi
   setup_nginx
   verify_gateway
   print_summary
