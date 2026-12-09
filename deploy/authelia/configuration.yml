@@ -36,7 +36,7 @@ access_control:
   default_policy: 'deny'
   rules:
     # 登录一次即可访问；需要更强保护时改成 two_factor（需先配置二次验证方式）
-    - domain: 'whiteboard.example.com'
+    - domain: 'kanb.zhiyin.monster'
       policy: 'one_factor'
 
 session:
@@ -44,9 +44,9 @@ session:
   inactivity: '8h'
   expiration: '24h'
   cookies:
-    - domain: 'example.com'
-      authelia_url: 'https://auth.example.com'
-      default_redirection_url: 'https://whiteboard.example.com'
+    - domain: 'zhiyin.monster'
+      authelia_url: 'https://auth.zhiyin.monster'
+      default_redirection_url: 'https://kanb.zhiyin.monster'
 
 storage:
   local:
